@@ -23,7 +23,7 @@ The **Source** column links to the guide that names the gap, where one exists.
 | # | Theme | Main services | Why invest |
 |---|---|---|---|
 | 1 | [Agent governance with Microsoft Agent 365](#3-agent-governance-with-microsoft-agent-365) | Agent 365, Microsoft Entra Agent ID, Defender, Purview | For organizations with the separate required licenses, five agents could use a central inventory, identity, and security view beyond this app. |
-| 2 | [Foundry guardrails](#4-foundry-guardrails) | Microsoft Foundry guardrails, Azure AI Content Safety | The model deployments use the default content filter, and no control scans the document text that agents read. |
+| 2 | [Foundry guardrails](#4-foundry-guardrails) | Microsoft Foundry guardrails, Foundry agent controls (preview), Azure AI Content Safety | The model deployments use the default content filter, and no control scans the document text that agents read. |
 | 3 | [Agent evaluation and optimization](#5-agent-evaluation-and-optimization) | Foundry evaluations, AI Red Teaming Agent, Agent Optimizer, GitHub Actions | Agent quality is checked by fixed cases on demand, not measured in a release gate or in operation. |
 | 4 | [Responsible AI and model lifecycle](#6-responsible-ai-and-model-lifecycle) | Microsoft Foundry, Key Vault, Azure Monitor | Some provenance and telemetry gaps remain, and model changes need a repeatable check. |
 | 5 | [Microsoft Defender for AI and cloud workloads](#7-microsoft-defender-for-ai-and-cloud-workloads) | Defender for Cloud, Defender XDR, Microsoft Sentinel | No runtime threat detection or AI security posture view covers the agents and their resources. |
@@ -60,6 +60,7 @@ Today, all three model deployments use the default guardrail. Injection resistan
 |---|---|---|
 | Define a project guardrail for the MVP with core harm categories, user prompt attacks, and indirect attacks, and assign it to the three model deployments. | Next | Configure Prompt Shields sensitivity separately; harm severity levels do not change it. |
 | Assign an agent guardrail to the prompt agents that scans tool responses for indirect attacks and task adherence, because `read_section` returns supplier document text. | Next | Preview intervention points. Confirm how guardrails apply to the hosted Supplier and Lifecycle agents, which reach the model through Agent Framework. |
+| Evaluate [Foundry agent controls](https://learn.microsoft.com/azure/foundry/agent-controls/overview) (preview), a managed policy service built on the open-source [Agent Control Specification](https://github.com/responsibleai/agent-control-spec), at the input, tool-call and output points, using representative supplier evidence. | Explore | Policies are a JSON manifest with Rego rules and optional Content Safety or LLM-judge annotators. A verdict is `allow`, `deny` or `transform`, and a `deny` can carry an approval request. The agent host enforces it; the service does not run tools or infer permissions. Confirm which intervention points reach the hosted Supplier and Lifecycle agents and the prompt agents, the preview limits and the false-positive rate. It complements the app's gates, human decisions and tool scopes and does not replace them. |
 | Start each new control in annotate mode on a test agent version, measure false positives on the synthetic evidence, then switch to annotate and block. | Next | Assigning a guardrail takes effect immediately. Adverse and audit reports may legitimately mention harmful topics. |
 | Handle a blocked request as an agent failure that defers to people, and record the detected risk and intervention point in telemetry. | Next | Extends the failure handling in [budgets, replays, and failures](agents-and-process.md#34-budgets-replays-and-failures); a block must never count as `no_issue`. |
 | Version guardrails as code: model guardrails in Bicep and agent assignments in `deploy`, with an infrastructure test that keeps them aligned. | Next | Today nothing in `infra/` sets a guardrail, so any change made in the portal would drift. |
@@ -100,8 +101,9 @@ Today, `scenario evaluation` runs fixed, labeled cases from `agents/evaluation/c
 | Review the app's AI marks, override controls, and escalation screens against Microsoft's Human-AI Interaction (HAX) guidance. | Explore | Use the review to identify improvements to user understanding, feedback, and human control. |
 | Move from the preview `agent-framework-foundry-hosting` package to a stable release when available. | Later | [Agents and process](agents-and-process.md#21-what-runs-where) |
 | Sign AI provenance records with a Key Vault key so they are verifiable outside the database. | Later | [EU AI Act](eu-ai-act.md#45-limits-of-the-application-layer) |
+| Decide per deployment whether to enable model-level text watermarking (`RequestControlled` or `AlwaysEnabled`). Confirm support for the pinned model versions on `DataZoneStandard` in the deployed region, and move the template to API version `2026-09-15-preview` or newer. | Explore | [EU AI Act](eu-ai-act.md#46-model-level-text-watermarking-available-not-enabled). Free-form text detection access is limited, so keep the app's own provenance record. |
 | Revalidate GPT-6.2 Sol, or later models, through the Foundry project endpoint and the evaluation gate before any model change. | Later | [Model selection](agents-and-process.md#36-model-selection-and-request-capacity) |
-| Evaluate decision models, such as Microsoft-Decision-1.1, for bounded classification and routing roles. | Explore | [Model selection](agents-and-process.md#36-model-selection-and-request-capacity) |
+| Reconsider decision models, such as [Microsoft-Decision-1.1](https://commandline.microsoft.com/microsoft-decision-model-ga/), for bounded classification and routing roles once the evaluation gate can compare them with the language models on accuracy, calibrated confidence, latency and cost. | Explore | [Model selection](agents-and-process.md#36-model-selection-and-request-capacity) |
 
 ## 7. Microsoft Defender for AI and cloud workloads
 
@@ -133,7 +135,7 @@ Today, no Defender plan is enabled, and the alerts that exist are three log aler
 | Place Azure Front Door with Web Application Firewall in front of the app, add rate limiting, and consider DDoS Protection. | Later | [Threat model](threat-model.md#3-threat-register) (T10, T12) |
 | Replace developer VM RDP with Azure Bastion. | Later | [Threat model](threat-model.md#3-threat-register) (T10) |
 | Apply Conditional Access, Entra ID Protection, Privileged Identity Management, access reviews, and per-person separation of duties for decision roles. | Later | [Threat model](threat-model.md#3-threat-register) (T01, T08, T11) |
-| Lock the digest immutability policy with an approved retention period, and add customer-managed keys. | Later | [Architecture](architecture.md#6-what-this-architecture-does-not-cover) |
+| Lock the digest immutability policy with an approved retention period, and add customer-managed keys. | Later | [Architecture](architecture.md#8-what-this-architecture-does-not-cover) |
 
 ## 9. Data security with Microsoft Purview
 
@@ -177,9 +179,12 @@ Today, no Defender plan is enabled, and the alerts that exist are three log aler
 | Automate ledger digest anchoring instead of the manual `ledger anchor` command. | Next | [Ledger verification](../app/README.md#51-ledger-verification) |
 | Move the CI workflow into `.github/workflows/` and enable Dependabot, secret scanning, and code scanning. | Next | [Threat model](threat-model.md#3-threat-register) (T11) |
 | Add automatic retry or release for stuck agent work, beyond detection. | Later | [Agents and process](agents-and-process.md#34-budgets-replays-and-failures) |
-| Enable zone redundancy for Container Apps, Azure SQL, and storage; add geo-replication and tested restores. | Later | [Threat model](threat-model.md#3-threat-register) (T13) |
+| Create a zone-redundant Container Apps environment with at least two replicas; enable zone redundancy for Azure SQL and select storage redundancy based on availability and recovery requirements. Verify support in the chosen region. | Later | [Architecture](architecture.md#624-high-availability-within-a-region); [Microsoft Container Apps reliability](https://learn.microsoft.com/azure/reliability/reliability-container-apps) |
+| Design and test cross-region recovery for the app, SQL, passport snapshots, digests, Foundry agents and workflow dispatch. Choose the secondary region and the Durable Task Scheduler recovery approach based on service availability, data-zone requirements and cost. | Later | [Architecture](architecture.md#625-disaster-recovery-across-regions); [Threat model](threat-model.md#3-threat-register) (T13) |
+| Define Fabric recovery for the optional data exchange and reporting path: choose the capacity region, decide on the OneLake disaster recovery switch, rebuild lakehouses, notebooks and pipelines from the repository, and rerun the hash-checked exchanges. SQL stays the system of record. | Explore | [Architecture](architecture.md#624-high-availability-within-a-region), [architecture](architecture.md#625-disaster-recovery-across-regions) and [Reliability in Microsoft Fabric](https://learn.microsoft.com/fabric/security/reliability-fabric) |
+| Build an operator-independent, read-only continuity tier for published passports, with separate public and restricted views, independently controlled identifier routing, export validation and integrity checks. | Explore | [Architecture](architecture.md#7-continuity-and-exit). Legal authorization, operator responsibilities and funding are outside this platform roadmap. |
 | Replace the single application lock with per-battery or per-lot locking, and test concurrency with multiple replicas. | Later | [App design choices](../app/README.md#5-why-it-is-built-this-way) |
-| Design organization-level isolation with separate tenants or row-level security. | Explore | [Architecture](architecture.md#6-what-this-architecture-does-not-cover) |
+| Design organization-level isolation with separate tenants or row-level security. | Explore | [Architecture](architecture.md#8-what-this-architecture-does-not-cover) |
 
 ## 13. App enhancements
 
@@ -195,7 +200,7 @@ Today, no Defender plan is enabled, and the alerts that exist are three log aler
 
 - Does the organization own the separate Agent 365 licenses required for these capabilities, and which features are included and generally available in the target tenant?
 - Which autonomy and impact criteria should determine an agent's risk classification and required controls?
-- Which preview guardrail features (tool call and tool response scanning, task adherence, personally identifiable information) are acceptable before they are generally available?
+- Which preview guardrail and policy features (tool call and tool response scanning, task adherence, personally identifiable information, and Foundry agent controls) are acceptable before they are generally available?
 - What release thresholds should each agent meet, and who approves a release that misses one?
 - Which Defender plans justify their cost for an MVP with synthetic data, and who responds to their alerts?
 - Should Purview capture prompts or agent responses when the current telemetry policy prohibits storing prompts?
@@ -205,7 +210,7 @@ Today, no Defender plan is enabled, and the alerts that exist are three log aler
 
 ## 15. Sources
 
-Read on November 24 and 26, 2026.
+Read on November 24 and 26, 2026, except where a reading date follows the link.
 
 - [Microsoft Agent 365 service description](https://learn.microsoft.com/office365/servicedescriptions/microsoft-agent-365/microsoft-agent-365)
 - [Microsoft Agent 365 licensing FAQ](https://www.microsoft.com/licensing/faqs/122)
@@ -236,5 +241,11 @@ Read on November 24 and 26, 2026.
 - [Extending Defender's AI threat protection to Microsoft Foundry agents](https://techcommunity.microsoft.com/blog/microsoftdefendercloudblog/extending-defender%E2%80%99s-ai-threat-protection-to-microsoft-foundry-agents/4491927)
 - [AI security posture management in Defender for Cloud](https://learn.microsoft.com/azure/defender-for-cloud/ai-security-posture)
 - [Fabric IQ tool for Foundry (preview)](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/fabric-iq)
+- [What are agent controls? (preview)](https://learn.microsoft.com/azure/foundry/agent-controls/overview), read December 3, 2026
+- [Agent Control Specification](https://github.com/responsibleai/agent-control-spec), read December 3, 2026
+- [Content provenance](https://learn.microsoft.com/azure/foundry/responsible-ai/content-safety/provenance-disclosure), read December 3, 2026
+- [Enable text watermarking for Microsoft Foundry GPT model deployments](https://learn.microsoft.com/azure/foundry/responsible-ai/content-safety/enable-text-watermarking-gpt-models), read December 3, 2026
+- [Reliability in Microsoft Fabric](https://learn.microsoft.com/fabric/security/reliability-fabric), read December 3, 2026
+- [Microsoft-Decision-1.1 is now generally available for fast, low-cost decision making](https://commandline.microsoft.com/microsoft-decision-model-ga/), read December 3, 2026
 
 The other items come from this folder's guides and are linked in each table.

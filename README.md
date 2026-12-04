@@ -51,7 +51,7 @@ Before deploying, read the [AI and EU AI Act guide](docs/eu-ai-act.md), includin
 
 Each agent operates within code-enforced limits (autonomy levels L2 to L4). Only people resolve sourcing concerns, decide compliance cases, approve a second life, and activate guidance. Assign named, briefed people to these roles.
 
-The app records each accepted agent text and labels it as AI-generated at the application level. You can check copied text with `POST /provenance/verify` (Art. 50(2)).
+The app records each accepted agent text and labels it as AI-generated at the application level. You can check copied text with `POST /provenance/verify` (Art. 50(2)). Model-level text watermarking is available for the pinned models but not enabled ([details](docs/eu-ai-act.md#46-model-level-text-watermarking-available-not-enabled)).
 
 Before the Supplier agent reads a lot's evidence, the app screens every document with Prompt Shields. A document that carries hidden instructions sends the lot to a person's review, and no model reads it. Measure detection with `python -m dbp_mvp scenario evaluation --apply --shield` ([walkthrough](docs/scenario-walkthrough.md#8-optional-evaluating-the-agent-instructions)).
 

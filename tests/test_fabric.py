@@ -1156,10 +1156,18 @@ class SeedTests(FabricCase):
         lot = {"lot_id": "LOT-1", "supplier_id": "SUP-1", "material": "lithium", "present_fields": "",
                "required_fields": ""}
         self.assertEqual(tuple(domain.lot_claim_row(lot)), LOT_CLAIM_COLUMNS)
-        report = self.app.service.report_export()
+        reports = []
+
+        def get_report(url, token):
+            status, text = self.app.get(url, token)
+            reports.append(json.loads(text))
+            return status, text
+
+        result = self.publish(get=get_report)
+        [report] = reports
         self.assertEqual(len(report["rows"]), 5)
-        result = self.publish(get=self.app.get)
         self.assertRegex(result["export_id"], EXPORT_ID)
+        self.assertEqual(result["export_id"], report["export_id"])
         self.assertEqual((result["rows"], result["lot_claims"]), (5, len(report["lot_claims"])))
         expected = measure_tables(report["rows"], report["lot_claims"],
                                   {"export_id": result["export_id"], "generated_utc": report["generated_utc"]})

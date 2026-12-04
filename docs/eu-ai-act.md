@@ -2,7 +2,7 @@
 
 This guide explains the MVP's agent limits, human decisions, application-level AI text marking, and predeployment governance checks. Section 1 summarizes the design; later sections explain its controls and gaps.
 
-The legal discussion retains the source review dated November 13, 2026, covering Regulation (EU) 2024/1689 (the AI Act) and the cited Regulation (EU) 2026/1744. This editorial revision does not reverify those sources or their application dates.
+The legal discussion retains the source review dated November 13, 2026, covering Regulation (EU) 2024/1689 (the AI Act) and the cited Regulation (EU) 2026/1744. This editorial revision does not reverify those sources or their application dates. The two Microsoft Learn pages on content provenance and text watermarking were reread on December 3, 2026.
 
 > **Not legal advice.** This is an engineering interpretation for a synthetic MVP, not a conformity assessment. Counsel has not reviewed it. Confirm the cited amendments, application dates, classification, and your duties before real use. Local tests do not establish end-to-end behavior in an Azure tenant.
 
@@ -16,7 +16,7 @@ The legal discussion retains the source review dated November 13, 2026, covering
 | **Autonomy** | The Act sets no levels; the MVP caps each agent. Watch **L2** recommends; Supplier **L3** acts and escalates risk; Carbon, Issuance and Lifecycle **L4** finish their step only through code-owned gates. No agent can override a gate, clear a concern or take a human decision. | Never widen an agent's actions without reassessing ([2.2](#22-autonomy-levels-of-the-five-agents)). |
 | **Human in the loop** | Mandatory human oversight (Art. 14, 26) applies only to high-risk systems. By design, people alone resolve sourcing reviews, decide compliance cases, approve second life and activate Watch guidance. A battery with no flagged lot publishes without a person. | Assign named, briefed people to these roles; never give one to an agent identity ([2.3](#23-decisions-only-a-person-can-take)). |
 | **Monitor and stop** | The Operator can inspect runs and refusals. `DBP_AGENT_MODE=off` stops agent execution but enables deterministic publication of eligible batteries without agent checks. | Review both effects before changing the setting ([2.5](#25-monitoring-and-stopping-the-agents)). |
-| **AI text marking** (Art. 50(2), application date recorded as August 2, 2026) | The app records and labels accepted agent text. `POST /provenance/verify` matches normalized copies; rejected-output fragments can remain unmarked. These controls do not establish legal compliance. | Confirm applicability and keep marking enabled ([4](#4-how-ai-text-is-marked-and-detected-art-502)). |
+| **AI text marking** (Art. 50(2), application date recorded as August 2, 2026) | The app records and labels accepted agent text. `POST /provenance/verify` matches normalized copies; rejected-output fragments can remain unmarked. Microsoft lists model-level text watermarking for the three pinned models; it is available but not enabled here. These controls do not establish legal compliance. | Confirm applicability, keep marking enabled and decide per deployment whether to enable watermarking ([4](#4-how-ai-text-is-marked-and-detected-art-502), [4.6](#46-model-level-text-watermarking-available-not-enabled)). |
 | **Talking to people** (Art. 50(1)) | No agent chats with or writes to a natural person. | Disclose AI before adding one that does. |
 | **AI literacy** (Art. 4) | Briefings defined, not delivered. | Brief every role holder ([6](#6-ai-literacy-art-4)). |
 | **Research exclusion** (Art. 2(8)) | A private, synthetic deployment that only explores the design is most likely outside the Act. | It ends when the system is put into service or tested in real-world conditions; treat real data or real use as that point ([3.1](#31-your-role)). |
@@ -125,7 +125,7 @@ A Supplier `no_issue` on an unflagged lot, the Carbon calculation, Issuance publ
 
 ## 4. How AI text is marked and detected (Art. 50(2))
 
-Art. 50(2) addresses machine-readable marking and detection of synthetic content, subject to its scope and technical-feasibility provisions. The MVP records provenance in the app, independently of the model. The implementation and limits below are engineering controls, not a determination that the legal requirement is met.
+Art. 50(2) addresses machine-readable marking and detection of synthetic content, subject to its scope and technical-feasibility provisions. The MVP records provenance in the app, independently of the model. Microsoft also offers model-level text watermarking for supported models; the MVP does not enable it ([4.6](#46-model-level-text-watermarking-available-not-enabled)). The implementation and limits below are engineering controls, not a determination that the legal requirement is met.
 
 ### 4.1 What is marked
 
@@ -158,6 +158,20 @@ Invalid input returns `422` (`unknown_fields`, `text_or_provenance_id`, `bad_pro
 - **Normalized copies only.** Matching ignores Unicode-form and whitespace differences. Paraphrased, translated, or otherwise edited text does not match. This is the implementation's limit, not a conclusion about the limits of technical feasibility under the Act.
 - **No signature.** Tamper evidence comes from the SQL ledger ([app reference](../app/README.md#51-ledger-verification)); sign with a Key Vault key if records must be verifiable outside your database.
 - **Own method.** It is published here, not an industry standard. Local runs keep the records in memory, without a ledger.
+- **Application layer only.** The marks sit in the app's record, APIs and screens, not inside the text, so text copied elsewhere carries no mark. Section 4.6 covers the provider-side watermark that Microsoft offers for the pinned models.
+
+### 4.6 Model-level text watermarking (available, not enabled)
+
+Microsoft's [Content provenance](https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/content-safety/provenance-disclosure) page lists invisible text watermarking for Azure OpenAI models, including the three the MVP pins (`gpt-6.1-sol`, `gpt-5.6-luna` and `gpt-5.6-terra`). The model-serving stack applies the watermark; the app implements no algorithm. The MVP does not turn it on. It would complement the app's own record, not replace it.
+
+| Topic | Detail |
+|---|---|
+| Setting | `properties.textWatermarking` on each model deployment: `Disabled` (default), `RequestControlled` (only requests that send the header `x-ms-oai-enable-text-watermark: true`) or `AlwaysEnabled`. It applies per deployment, for the Chat Completions or Responses API |
+| In this MVP | Nothing sets it, so every deployment keeps the default `Disabled`. The Bicep template deploys models with API version `2026-09-01`; the property needs `2026-09-15-preview` or newer |
+| Availability | Varies by model, version, region and serving path. The Learn example uses `GlobalStandard`; confirm support for the pinned versions on `DataZoneStandard` in the deployed region before relying on it |
+| Detection | The free-form text detection API is limited to verified expert organizations and starts with an email request. Detection is probabilistic: "not detected" does not mean a person wrote the text, and "detected" does not establish authorship. Provenance information might not survive all transformations, such as editing |
+| What it adds | A provider-side signal inside the text, which might remain when labels and metadata are removed |
+| What stays | Human decisions, gates and the app's provenance record. Legal adequacy is still unconfirmed |
 
 ## 5. Model register and change review
 
@@ -202,6 +216,7 @@ Record each briefing per person (person, role, briefing version, date, delivered
 | No counsel review, no AI system register | The classification is an engineering reading | Counsel confirms role, class and duties |
 | No measured model quality established by this guide | Accuracy, false `no_issue` rate, and deployed refusal behavior remain unquantified here | Run `scenario evaluation --apply` and record results and sample size in the target environment |
 | A failed activation's error message can quote rejected model output | Unmarked AI text fragments in staff-only run results | Drop input values from stored validation errors |
+| Model-level text watermarking is available for the pinned models but not enabled | Text copied out of the app carries no mark, and an edited copy no longer matches the app's record | Decide per deployment; confirm support for the pinned versions, region and serving path; move the template to API version `2026-09-15-preview` or newer; validate end to end (section 4.6) |
 | Prompt Shields screens supplier evidence, but on the deployed endpoint it detected only 4 of 8 synthetic attack probes (0 of 9 clean probes flagged, 26 November 2026); detection on real supplier formats is not measured; it screens text only and is trained mainly on English | A missed attack reaches the model, where only the instruction guard, scopes and human decisions remain | Keep the report with the model register, add a second guardrail layer, and repeat with real document formats |
 | No test prevents per-person oversight metrics | Staff monitoring is an excluded use | Keep telemetry role-level; add a check |
 | Briefings defined but not delivered | Role holders may misunderstand agent limits or their own duties | Deliver and record the briefings in section 6 |
@@ -215,6 +230,7 @@ Record each briefing per person (person, role, briefing version, date, delivered
 - [ ] Keep the agents' actions, gates and human decisions in section 2, or reassess first.
 - [ ] Run `python -m dbp_mvp scenario evaluation --apply` and keep the results with the model register.
 - [ ] Keep `AiContentProvenance`, the labels, and `POST /provenance/verify` with their tests passing; review model changes as described in section 5.
+- [ ] Decide whether to enable model-level text watermarking for each deployment, after confirming support for the model, version, region and serving path (section 4.6).
 - [ ] Use synthetic data only until the real-data gap in section 7 is closed.
 
 ## 9. Sources
@@ -227,5 +243,6 @@ Read on 13 November 2026, except where noted.
 - Code of Practice on transparency of AI-generated content: <https://digital-strategy.ec.europa.eu/en/policies/code-practice-ai-generated-content>
 - Draft Commission guidelines on high-risk classification: <https://digital-strategy.ec.europa.eu/en/policies/guidelines-ai-high-risk-systems>
 - Regulation (EU) 2016/679 (GDPR), Art. 22, checked on 16 November 2026 in an unofficial reproduction: <https://gdpr-info.eu/art-22-gdpr/>
-- Microsoft Learn, *Content provenance* (ms.date 3 November 2026): <https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/content-safety/provenance-disclosure>
+- Microsoft Learn, *Content provenance* (ms.date 17 November 2026, updated 2 December 2026; read 3 December 2026): <https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/content-safety/provenance-disclosure>
+- Microsoft Learn, *Enable text watermarking for Microsoft Foundry GPT model deployments* (ms.date 17 November 2026, updated 30 November 2026; read 3 December 2026): <https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/content-safety/enable-text-watermarking-gpt-models>
 - IPTC digital source type vocabulary: <https://cv.iptc.org/newscodes/digitalsourcetype/>

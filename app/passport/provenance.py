@@ -4,8 +4,8 @@ Every non-empty text field an agent returns (reason, policy_title, policy_text) 
 AiContentProvenance, written in the same transaction as the text. The record states which agent and model wrote it,
 when, where the text is stored and a SHA-256 fingerprint of the normalised text. It names no people: the person or
 workflow that started the task stays in AgentTasks. The identifier is derived from the task and field, so screens
-and APIs can link a label without another lookup. Model-level text watermarking is a separate layer, documented in
-docs/eu-ai-act.md.
+and APIs can link a label without another lookup. Model-level text watermarking is a separate, provider-side layer that
+this module does not enable; docs/eu-ai-act.md section 4.6 describes it.
 """
 
 import unicodedata

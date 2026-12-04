@@ -2,6 +2,8 @@
 
 This guide describes how the synthetic battery passport MVP prepares supplier data, creates passport records, and tracks lifecycle events. AI agents propose actions within code-enforced boundaries, and people make specified decisions. The design is not a production or compliance architecture.
 
+Sections 6 and 7 review the design against the Azure Well-Architected Framework and describe a separate continuity and exit approach.
+
 Use synthetic data only. The MVP is not built to protect real personal or commercial data; see the [security policy](../SECURITY.md).
 
 Start with the overview in section 1. For deployment steps and settings, see the [deployment guide](deployment.md). The [app reference](../app/README.md) describes the app's rules, roles, and endpoints. The [security and responsible AI threat model](threat-model.md) covers trust boundaries, controls, compliance mappings, and production gaps.
@@ -39,7 +41,7 @@ flowchart LR
 - **People make specified decisions.** Sourcing reviews, compliance cases, second-life approval, and activation of Watch guidance stay with named human roles. No agent identity holds those roles.
 - **Private data plane.** SQL, both storage accounts, and the Foundry account have public network access disabled. Operator work runs from a developer VM inside the network. Other services have public endpoints ([section 2](#2-network-and-trust-boundaries)).
 - **Microsoft Entra identities.** Staff, the operator, the app, and the hosted agents have their own identities and scoped roles ([section 4](#4-identities-and-permissions)). SQL accepts Entra authentication only, and the MVP does not use SQL passwords or storage keys.
-- **Checkable evidence.** SQL ledger tables, versioned Blob snapshots, and ledger digests in a separate storage account help detect tampering. The app records each snapshot's hash and Blob version ID and writes snapshots without overwriting them. The passport container has no locked immutability policy. The app also records provenance for accepted agent text.
+- **Checkable evidence.** SQL ledger tables, versioned Blob snapshots, and ledger digests in a separate storage account help detect tampering. The app records each snapshot's hash and Blob version ID and writes snapshots without overwriting them. The passport container has no locked immutability policy. The app also records provenance for accepted agent text. Model-level text watermarking is a separate, provider-side layer that Microsoft lists for the pinned models; this MVP does not enable it.
 - **Reproducible packages with a Fabric fallback.** The generator normally reuses the saved build for a series and size. If the Fabric package build fails or differs from the local build, the local package is used. This fallback does not replace Fabric reporting or remove deployment prerequisites when Fabric is enabled.
 
 ### 1.2 How a passport comes to life
@@ -75,7 +77,7 @@ flowchart LR
     Report --> PBI["Optional Power BI model and report"]
 ```
 
-The following sections cover [network and trust boundaries](#2-network-and-trust-boundaries), [components](#3-components), [identities and permissions](#4-identities-and-permissions), [data flow details](#5-data-flow), and [limitations](#6-what-this-architecture-does-not-cover).
+The following sections cover [network and trust boundaries](#2-network-and-trust-boundaries), [components](#3-components), [identities and permissions](#4-identities-and-permissions), [data flow details](#5-data-flow), the [Well-Architected review](#6-well-architected-review), [continuity and exit](#7-continuity-and-exit), and [limitations](#8-what-this-architecture-does-not-cover).
 
 ## 2. Network and trust boundaries
 
@@ -227,9 +229,11 @@ The agent contract is `dbp-agent-2` with policy `synthetic-agent-policy-2` (`app
 
 The app refuses an action outside the role's set with `403 action_scope`; the hosted Lifecycle agent also refuses one before answering (`422`). Separate Decimal arithmetic checks Carbon's result and records a verifier fact. Issuance requires a matching fact before publication.
 
-Accepted agent text fields receive an append-only `AiContentProvenance` record and labels on relevant APIs and screens. A validation error can quote rejected model output without a mark. The [AI and the EU AI Act guide](eu-ai-act.md) describes the provenance method and its limits.
+Accepted agent text fields receive an append-only `AiContentProvenance` record and labels on relevant APIs and screens. A validation error can quote rejected model output without a mark. The [AI and the EU AI Act guide](eu-ai-act.md) describes the provenance method and its limits, and why model-level text watermarking, which Microsoft lists for these models, is available but not enabled.
 
 In agent mode, the durable workflow routes Supplier to Carbon and then Issuance on success. It routes verified Lifecycle events and weekly Watch triggers separately. New evidence and human decisions create new supplier triggers once the lot has a supplier claim. Changing agent instructions changes their fingerprint, so the next `deploy` creates new agent versions.
+
+The shared model capacity and model lifecycle trade-offs are reviewed in [section 6.2.3](#623-model-capacity-and-lifecycle).
 
 ### 3.4 Microsoft Fabric
 
@@ -276,6 +280,8 @@ No workbook query or alert has run against Application Insights yet. The app sen
 
 The Foundry account and passport project each have a `foundry-logs` diagnostic setting that sends all available logs and metrics to the same workspace. The account setting includes request logs for Prompt Shields and model calls; the project setting includes project audit and trace logs. Prompt Shields calls appear in `AzureDiagnostics` with category `RequestResponse` and operation `Shield Prompt`. These records hold request metadata such as time, caller and HTTP status, not the attack verdict; the app's `prompt_attack_detected` audit and `gate.failed` events record the verdict and its consequence. A subscription policy may add its own diagnostic setting to a central workspace alongside these.
 
+Section [6.2.1](#621-failure-modes-and-degradation) describes what remains available when a dependency or monitoring service fails.
+
 ### 3.6 Developer VM
 
 The developer VM runs Windows 11 Enterprise on `Standard_D4s_v5`, with a Standard SSD OS disk and daily auto-shutdown. Stage A installs Git, Python 3.14, Azure CLI, Azure Developer CLI, and Bicep through Run Command. It clones the repository to `C:\battery-passport` and copies your settings. The setup checks the signatures of the installers it downloads for Git, Python, Azure CLI, and Azure Developer CLI; it installs Bicep through Azure CLI. The VM runs operator commands and is not on the app's runtime path.
@@ -306,9 +312,165 @@ The diagram in [section 1.2](#12-how-a-passport-comes-to-life) shows the overall
 - **Mock connector.** Signed claims and partner events reach the app through a **mock** connector, with agreements, signature, registry, and replay checks and a message log in the ledger. It is not dataspace software and claims no Gaia-X or Catena-X conformance. Trust in a message comes from its party's signature, not from the caller.
 - **One package contract.** Fabric and the local build run the same standard-library rules (`data/pipeline/`) and produce package contract `dbp-passport-package-2`, which `data/package.py` checks independently. The package carries each battery's allocated energy and grid factor ID. Carbon factors are illustrative values from `data/factors.toml`. The app reads contract 2 directly with its own independent check.
 
-## 6. What this architecture does not cover
+## 6. Well-Architected review
+
+This section reviews the design against the five pillars of the [Azure Well-Architected Framework](https://learn.microsoft.com/azure/well-architected/pillars) and its [AI workload guidance](https://learn.microsoft.com/azure/well-architected/ai/get-started). It describes the current design and possible production directions, not a completed Well-Architected assessment. The [threat model](threat-model.md) remains the detailed security analysis, and the [roadmap](roadmap.md) tracks potential investments.
+
+One principle applies across the pillars: **authority stays outside the model.** Agents propose actions, while application rules, verifiers and people enforce the decisions that change passport state.
+
+### 6.1 Workload priorities
+
+The MVP has no declared service level objective (SLO), recovery time objective (RTO) or recovery point objective (RPO). A production owner should set targets for each flow and test them against the business need.
+
+| Flow | Priority | Current expectation |
+|---|---|---|
+| Public and restricted passport reads | Highest | Must remain available for the relevant passport lifetime. Today both depend on the app, SQL and app storage. |
+| Human decisions and publication | High | A decision can wait during an outage, but a recorded decision must not be silently lost or duplicated. |
+| Agent processing | Deferrable | Work can pause. A failed or deferred agent must not bypass an application gate. |
+| Fabric preparation, data exchange and reporting | Lower | Package preparation has a local fallback. Reporting can be rebuilt from the app export. Aftersales intake waits for a verified Fabric package, with no local substitute in Azure. |
+
+### 6.2 Reliability
+
+#### 6.2.1 Failure modes and degradation
+
+| Failure | Current behavior | Available functions and detection |
+|---|---|---|
+| Model call or agent fails, times out or is throttled | The failure is recorded as the task result. No permissive or mocked answer is substituted. A replay of the same task returns its stored result. Event triggers use context-derived task IDs, so a failed run may need changed context or an explicitly authorized new task. | Public reads and human decisions remain available while SQL and app storage are healthy. Pending work older than 15 minutes is counted; the alert is opt-in. |
+| Prompt Shields is unavailable | The screening error propagates and the Supplier run fails closed before evidence is sent to the model. | The task fails; a person must address the service or evidence issue. |
+| Durable Task Scheduler is unavailable | The SQL outbox retains triggers. Dispatch attempts use stable workflow instance IDs and are retried up to five times before an item is marked failed. | The outbox view exposes attempts and the last error. Agent work is not automatically released. |
+| Azure SQL or app storage is unavailable | The readiness endpoint checks both dependencies. A replica that fails readiness is removed from traffic. Since passport reads use the same app and data plane, public and restricted reads are also unavailable. | Readiness returns an error; Container Apps and the Operations workbook provide service signals when monitoring is available. |
+| Container App replica fails | Container Apps health probes can remove an unhealthy replica and replace it. The environment is not configured for zone redundancy, and its maximum of three replicas does not itself guarantee availability during a zone outage. | Liveness and readiness probes, plus platform health signals. |
+| Fabric is unavailable or paused | Package preparation uses the local fallback when the Fabric build fails or differs. A failed aftersales run is not replaced by local data in Azure, so new aftersales packages wait. Reporting waits for the next `report publish`. Customer views read SQL rather than a live lakehouse. | The passport app remains available if its own dependencies are healthy. The `status` command shows the capacity state. |
+| Monitoring is unavailable | Decisions do not depend on telemetry or workbook queries. | Observability is reduced until monitoring recovers. |
+
+#### 6.2.2 Agent reliability patterns
+
+- **Bounded proposals.** Strict response schemas, role-specific actions and tool reads, application gates, and an independent Carbon calculation check constrain model output.
+- **Recorded work.** Business state and agent results are stored in SQL. The transactional outbox records work to dispatch. Durable Task Scheduler separately stores orchestration state, so recovery must reconcile scheduler instances with SQL tasks and outbox entries.
+- **Idempotency and retries.** Task and workflow identifiers prevent duplicate effects. Outbox dispatch retries are bounded. Reusing an agent task returns the stored result, including a failure, rather than silently making another model call.
+- **No repeated no-progress steps.** The workflow stops when an agent defers or does not change state. It does not loop on the same step. Stuck work is detected, not automatically retried or released.
+- **Resource budgets.** The app limits reads, output tokens, execution time, record size and replica count. These limit a run's impact but do not replace capacity planning or load tests.
+- **Stop switch semantics.** `DBP_AGENT_MODE=off` stops agent execution, but it is not a publication stop: eligible batteries can be published by the deterministic rule without an agent check. Review this consequence before using it.
+
+See [budgets, replays and failures](agents-and-process.md#34-budgets-replays-and-failures) for the current limits and [roadmap section 12](roadmap.md#12-reliability-scale-and-operations) for operational gaps.
+
+#### 6.2.3 Model capacity and lifecycle
+
+Supplier, Carbon, Issuance, Lifecycle and Watch share three model deployments. Carbon, Issuance and Lifecycle share Luna's 200 requests per minute and 200,000 tokens per minute allocation, so their demand can compete. The effective quota must be checked in the deployed region. `DataZoneStandard` is a data processing and residency choice, not a multi-region or availability-zone failover design.
+
+The deployment pins model names and versions in the agent contracts, but does not set a model version upgrade option. Production operation should track model retirement, reserve and verify quota, evaluate replacement versions against representative cases, and promote changes only after the release thresholds pass. The [roadmap](roadmap.md#6-responsible-ai-and-model-lifecycle) lists these changes.
+
+#### 6.2.4 High availability within a region
+
+The deployment uses Sweden Central. The following are design directions, not capabilities currently enabled by this MVP.
+
+| Component | Current state | High availability direction |
+|---|---|---|
+| Azure Container Apps | Consumption workload profile, up to three replicas, no zone redundancy configured. Minimum replicas can be zero or one depending on settings. | Create a zone-redundant environment in a supported region and run at least two replicas when the workload requires availability across zones. Zone redundancy is configured when creating the environment, so migration requires a new environment. |
+| Azure SQL Database | General Purpose serverless, auto-pause after 60 minutes, locally redundant backup storage. | Evaluate zone-redundant General Purpose in the chosen region. Database zone redundancy and backup storage redundancy are separate settings. Decide whether auto-pause is compatible with read latency targets. |
+| App and digest storage | Standard locally redundant storage. App blobs have versioning and seven-day soft delete. | Use zone-redundant storage where supported and select geo-redundancy separately if regional recovery is required. |
+| Azure Container Registry | Standard SKU. | In regions that support availability zones, Standard registries are zone-redundant by default. Confirm regional support and service behavior during an outage. |
+| Durable Task Scheduler | Consumption SKU. | Do not assume zone failover. The SQL outbox preserves dispatch requests, but orchestration recovery must be tested. Cross-region Durable Task Scheduler disaster recovery requires Dedicated SKU schedulers in two regions and incurs cost for both. |
+| Microsoft Foundry | Private account and model deployments in the selected region and data zone. | Confirm documented service availability, model quota and agent behavior for the target region. Data zone processing does not by itself provide application failover. |
+| Microsoft Fabric (optional) | F2 capacity in the deployment region, with data in OneLake. Paused outside Fabric work. No Fabric-specific resilience setting is configured. | Fabric distributes its resources across availability zones without customer configuration, and data engineering supports zones when data is in OneLake. In a zone outage, running Spark jobs may fail and must be resubmitted, and SQL analytics endpoint queries may need a restart. Confirm region support. SQL stays the system of record. |
+| Fabric data exchange | Stage B uploads deliveries and fetches the gold package. Aftersales output reaches the app through VM and app intake. `report publish` writes the status export. Each exchange is hash checked and repeatable. The VM and the app run in one region. | Treat every exchange as restartable, and keep a runner that can reach both the app and Fabric. A missed exchange delays new packages and reports; published passports and customer views keep reading SQL. |
+
+Availability zone setup and replica requirements are described in [Container Apps reliability guidance](https://learn.microsoft.com/azure/reliability/reliability-container-apps). See also [Azure SQL zone redundancy](https://learn.microsoft.com/azure/azure-sql/database/enable-zone-redundancy), [Container Registry zone redundancy](https://learn.microsoft.com/azure/container-registry/zone-redundancy) and [Reliability in Microsoft Fabric](https://learn.microsoft.com/fabric/security/reliability-fabric).
+
+#### 6.2.5 Disaster recovery across regions
+
+Availability zones do not protect against a regional outage. A production deployment should select a secondary region only after checking service availability, model quota, data residency requirements, network dependencies, and recovery cost.
+
+| Capability | Possible design | Recovery concern |
+|---|---|---|
+| Read-only passports | Keep a separately addressable copy of published passport views in the secondary region and route a stable public hostname through Azure Front Door. | Define how public and restricted views are replicated, how stale data is labeled, and how the hostname is controlled. |
+| Application and SQL | Deploy a standby app and configure an Azure SQL failover group or another supported recovery pattern. | SQL geo-replication is asynchronous. Forced failover can lose recent writes. Reconcile human decisions, passport snapshots and ledger digests before resuming writes. |
+| Blob data | Use a supported geo-redundancy or export process for passport snapshots and digest material. | Replication is asynchronous. Verify which versions and digests reached the secondary before declaring recovery. |
+| Agent workflows | Recreate or recover the scheduler in the secondary region, then reconcile its instances with SQL tasks and outbox records. | Durable Task Scheduler disaster recovery requires Dedicated SKU schedulers in both regions. Alternatively, rebuild eligible work from SQL through an explicitly designed, idempotent recovery process. |
+| Foundry agents and models | Deploy and evaluate agents in the secondary region, with quota available before an incident. | Do not assume model versions, quota, private networking or hosted agent definitions are automatically copied. |
+| Fabric items and OneLake data | Rebuild rather than fail over: create a capacity and workspace in the recovery region, let the deployment tool recreate the lakehouses, notebooks and pipelines from the repository, and rerun package preparation. Decide whether the lakehouse data justifies Fabric's capacity disaster recovery switch, which replicates OneLake data to a paired region. | The switch covers OneLake data only, is opt-in, adds storage and operation charges, needs a Fabric-supported region pair (confirm one for the chosen region) and cannot be changed again for 30 days. After a Fabric failover, notebook code is not saved, so rebuild from the repository. Fabric is not a recovery copy of passport data. |
+| Fabric data exchange | After recovery, rerun the exchanges: package fetch, aftersales import and `report publish`. | Hashes are verified, and a repeated export ID replaces its rows. A failed Fabric run is not replaced by local aftersales data in Azure, so aftersales intake waits. Confirm that the runner, the app and Fabric can reach each other in the recovery region. |
+| Reporting | Rebuild reports from the app's reporting export. | The reporting export is not a full passport archive or a recovery copy. |
+
+Failover should be a tested operational procedure with an owner, decision criteria, data validation, a read-only or write-enabled mode, and a failback plan. The MVP has no secondary region or tested disaster recovery procedure. See the [roadmap](roadmap.md#12-reliability-scale-and-operations), [Microsoft's Durable Task Scheduler disaster recovery guidance](https://learn.microsoft.com/azure/durable-task/scheduler/disaster-recovery) and [Fabric reliability guidance](https://learn.microsoft.com/fabric/security/reliability-fabric).
+
+#### 6.2.6 Backup and restore
+
+Azure SQL point-in-time restore is available through the platform, but this deployment requests locally redundant backup storage. App storage uses local redundancy, versioning and seven-day soft delete. The digest storage account is separate, but its immutability policy is unlocked. These controls aid recovery from some errors; they do not establish regional recovery or protect against loss of the operator's subscription.
+
+Before restored data is used, reconcile SQL ledger digests, snapshot hashes and Blob version IDs. Test both recovery and the resulting public and role-scoped views. The MVP has no tested restore procedure. See [threat model T13](threat-model.md#3-threat-register).
+
+### 6.3 Security
+
+The MVP layers identity, network, data and application controls. The following summarizes those layers; the [threat model](threat-model.md) contains the detailed threats, evidence and production gates.
+
+| Layer | Current control | Remaining direction |
+|---|---|---|
+| Identity and authority | Entra sign-in, managed identities, scoped SQL grants, separate hosted agent identities, role checks and human-only decisions | Conditional Access, privileged access management and access reviews for production roles |
+| Network | Private endpoints for SQL, storage, Foundry and Durable Task Scheduler; hosted agents run in the agents subnet | Add public ingress protection and controlled agent egress. Public app ingress and several management or monitoring endpoints remain intentional |
+| Data and evidence | Field policy, SQL ledger, versioned snapshots, separately stored digests, and telemetry allowlists | Assess locked retention, customer-managed keys and data discovery controls |
+| AI input and tools | Supplier evidence is screened by Prompt Shields before model access; a screening service failure fails closed. Agents have role-bounded reads and actions | Add a measured second guardrail layer, evaluation release gates and red-team testing. Evaluate [Foundry agent controls](https://learn.microsoft.com/azure/foundry/agent-controls/overview) (preview), a managed policy layer built on the [Agent Control Specification](https://github.com/responsibleai/agent-control-spec), at the input, tool-call and output points. It would complement the app's gates, human decisions and tool scopes, not replace them |
+| Detection and response | Foundry diagnostics, SQL security audit events, business workbooks and an agent stop switch | Alerts are disabled by default; add operational response procedures and evaluate Defender capabilities |
+| Software supply chain | Pinned base image and dependencies, model versions and installer checks | Add production image scanning, signing and continuous dependency and code analysis |
+
+The [roadmap](roadmap.md) identifies Microsoft platform security investments. Security decisions for a production deployment require the organization's own risk assessment and threat model.
+
+### 6.4 Cost, operational excellence and performance
+
+| Pillar | Current design | Trade-off or gap |
+|---|---|---|
+| Cost Optimization | Serverless SQL, optional scale-to-zero, paused Fabric capacity, per-call token and time budgets | Agent mode keeps a replica available. A failed Fabric pause can continue billing. No cost budget or alert is configured by default. |
+| Operational Excellence | Bicep deployment, versioned agent contracts, scenario evaluation, workbooks, and tag-guarded teardown | Evaluations do not gate releases. Alerts are disabled by default, and Fabric has not been validated in a live tenant. |
+| Performance Efficiency | App scales to three replicas, bounded agent calls, SQL capacity limit, and a local package fallback for Fabric preparation | One application lock serializes writes. No production load test or service-level measurement has been completed. |
+
+### 6.5 Review and change control
+
+Use the [Azure Well-Architected Review](https://learn.microsoft.com/assessments/azure-architecture-review/) and the [AI workload guidance](https://learn.microsoft.com/azure/well-architected/ai/get-started) to assess a production design. Record the workload owner, target SLOs and recovery objectives, material risks, accepted trade-offs and follow-up actions. Revisit this review after a change to model versions, agent autonomy, data classification, network boundaries, service regions or recovery requirements. A review does not itself establish compliance or validate a production deployment.
+
+## 7. Continuity and exit
+
+The [Battery Regulation](https://eur-lex.europa.eu/eli/reg/2023/1542/oj/eng) requires the battery passport to remain available after the responsible economic operator ceases to exist or ceases its activity in the Union (Article 78(e)). The passport ceases after the battery has been recycled (Article 77(8)). Access is free of charge and governed by access rights (Article 78(b)). The regulation provides for storage by the responsible operator or operators authorized to act on its behalf, and limits how an authorized service provider may use the data (Article 78(c) and (d)).
+
+High availability and disaster recovery protect a running service. They do not by themselves preserve access if the operator's subscription, tenant, domain or operating capability ends. Continuity requires a copy, an access path and funding that do not depend on the original operator.
+
+### 7.1 Continuity scope
+
+The minimum continuity service is read-only. Published passports, their version relationships, the stable identifier used to reach them, and the access rules must remain available. Agent execution, Fabric, reporting, the operations console and new decisions can stop until a successor operator assumes responsibility.
+
+| Must remain available | Can pause until a successor takes over |
+|---|---|
+| Published passport content, version history and predecessor or successor references | Foundry agents and Durable Task Scheduler |
+| Free public access to the public passport view | Fabric preparation, Power BI and analytics |
+| Restricted views for users entitled to them | Intake, mock connector and lifecycle updates |
+| Evidence of integrity for exported passport versions | Operations console and new publication decisions |
+
+### 7.2 Independent continuity tier
+
+| Element | Proposed design |
+|---|---|
+| Passport export | Export each published version in an agreed, documented, interoperable format with its identifier, version links and SHA-256 hash. Validate completeness before accepting the export. |
+| Integrity material | Include the corresponding ledger digest and the information needed to verify the snapshot without the original SQL database. The current digest policy is unlocked, so it is not an independently protected archive. |
+| Public read | Serve only public fields from precomputed content in an Azure Storage account, with Azure Front Door providing the stable public route. Keep the origin and subscription under the authorized continuity operator's control. |
+| Restricted read | Keep restricted content separate from public static content. Use an authenticated read service and the continuity operator's Microsoft Entra tenant to enforce and audit the applicable access groups. |
+| Identifier and domain | Maintain the QR hostname and DNS control independently of the original operator. Document and test the redirect to the continuity service. |
+| Optional full re-hosting | Escrow the Bicep, deployment tooling, signed app image, database backup and service configuration needed to restore more than read-only access. Confirm that the successor can obtain required Azure services, roles, quotas and licenses. |
+
+The public and restricted exports must remain separate. A public static site must not expose restricted content or depend on client-side filtering to enforce access. The written authorization, access rights, data format and operator responsibilities require legal and business approval; the platform design cannot make those decisions.
+
+### 7.3 Handover and exit test
+
+The operating agreement should identify the events that trigger handover, the people authorized to activate the continuity service, how the hostname is transferred, and how hosting is funded for the required period. During handover, keep the service read-only. Resume updates only after a successor has authority, reconciled the existing passport history and can create linked successor versions where needed.
+
+At least annually, test the continuity route without access to the original operator's subscription. Verify exported hashes and digests, confirm the public view and each restricted view, and measure how long handover takes. Record gaps and owners. This test is distinct from a regional disaster recovery exercise in [section 6.2.5](#625-disaster-recovery-across-regions).
+
+### 7.4 MVP status
+
+The continuity tier is not implemented. The MVP has versioned snapshots that the app does not overwrite, snapshot hashes and Blob version IDs, a separate digest account, and a minimal public view. These are useful source materials, not an exit-ready archive: the snapshots are not automatically copied to an independent operator, the digest policy is unlocked, and DNS and restricted-view transfer are not configured. The Fabric reporting export contains status rows, not complete passport snapshots, and is not an exit copy.
+
+## 8. What this architecture does not cover
 
 - Real supplier integration, EU registry submission, verifiable credentials, or legally valid passports.
-- High availability, disaster recovery, multi-region operation, or production sizing. A maximum of three app replicas does not guarantee redundancy, and the database is serverless.
+- Production availability targets, zone redundancy, tested disaster recovery, multi-region operation, or production sizing. See [section 6](#6-well-architected-review).
+- An independent continuity operator, exit-ready passport export, or tested handover. See [section 7](#7-continuity-and-exit).
 - Organization-level isolation between agents. Role separation is enforced by the app, not by separate tenants.
 - Customer-managed keys, Microsoft Purview, or a locked immutability policy.
