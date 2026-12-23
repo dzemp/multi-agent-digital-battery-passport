@@ -34,6 +34,11 @@ table lot_claim_status_current
 		summarizeBy: none
 		sourceColumn: lot_id
 
+	column series_id
+		dataType: string
+		summarizeBy: none
+		sourceColumn: series_id
+
 	column supplier_id
 		dataType: string
 		summarizeBy: none

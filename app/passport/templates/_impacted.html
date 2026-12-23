@@ -1,0 +1,22 @@
+{# Batteries that use the lot of a hold or compliance case, on hold first. The decision trail link is staff only. #}
+<section class="section" aria-labelledby="impacted">
+  <div class="section-head"><h2 id="impacted">Impacted batteries</h2>
+    <p>{{ held }} of {{ batteries|length }} on hold now. Batteries on hold are listed first.</p></div>
+{% if batteries %}
+  <div class="card table-card">
+  <table>
+    <thead><tr><th scope="col">Battery</th><th scope="col">Status</th>{% if batteries[0].trail_url %}<th scope="col">Decision trail</th>{% endif %}<th scope="col">Passport</th></tr></thead>
+    <tbody>
+    {% for battery in batteries %}
+      <tr><th scope="row">{{ battery.battery_id }}</th>
+        <td><span class="status tone-{{ battery.status.tone }}">{{ battery.status.text }}</span></td>
+        {% if battery.trail_url %}<td><a href="{{ battery.trail_url }}">Decision trail<span class="visually-hidden"> for {{ battery.battery_id }}</span></a></td>{% endif %}
+        <td><a href="{{ battery.public_url }}">Passport<span class="visually-hidden"> of {{ battery.battery_id }}</span></a></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+{% else %}
+  <div class="panel p-neutral"><p style="margin:0">No battery in this selection uses this lot.</p></div>
+{% endif %}
+</section>

@@ -18,7 +18,8 @@ from data.factors import load_factors
 from data.parties import registry
 from data.pipeline import code_hash
 from data.pipeline.deliveries import DELIVERY_MANIFEST, parse_delivery_set
-from data.pipeline.flows import EXPORT_FILE, EXPORT_ID, LOT_CLAIMS_FILE, TABLES, make_export, measure_tables
+from data.pipeline.flows import (EXPORT_FILE, EXPORT_ID, EXPORT_SCHEMA, LOT_CLAIMS_FILE, TABLES, make_export,
+                                 measure_tables)
 
 from . import MvpError, data_plane, fabric, powerbi, smoke
 from .config import MARKER, OUTPUT, ROOT
@@ -236,11 +237,12 @@ def compare(fabric_files, local_files):
 
 
 def run_supply(config, az, outputs, new_build=False, min_sequence=None, send=fabric.send, sleep=None, output=OUTPUT,
-               out=print):
-    """Prepare the series and build its package in Fabric; the local package is the fallback."""
-    for line in simulator.estimate_lines(config.extra_batteries):
+               out=print, tag=None):
+    """Prepare the series (the main one, or a tagged one) and build its package in Fabric; the local package is the
+    fallback."""
+    for line in simulator.estimate_lines(config.extra_batteries, tag):
         out(line)
-    state = prepare(config, new_build, min_sequence, output)
+    state = prepare(config, new_build, min_sequence, output, tag=tag)
     paths = simulator.build_paths(output, state)
     local = read_folder(paths["package"])
     result = {"build_id": state["build_id"], "build_sequence": state["build_sequence"],
@@ -366,9 +368,10 @@ def report_publish(config, az, outputs, app_url, app_id, get=smoke.http_get_auth
     if status != 200 or not isinstance(rows, list):
         raise MvpError(f"The app's status report answered {status}: {(text or '')[:200]}")
     export_id, generated = report.get("export_id"), report.get("generated_utc")
-    if report.get("schema_version") != "2" or not isinstance(export_id, str) or not EXPORT_ID.fullmatch(export_id):
-        raise MvpError("The app's status report is not a version 2 export with an export ID. Redeploy the app with "
-                       "python -m dbp_mvp deploy --from B3.")
+    if report.get("schema_version") != EXPORT_SCHEMA or not isinstance(export_id, str) or \
+            not EXPORT_ID.fullmatch(export_id):
+        raise MvpError(f"The app's status report is not a version {EXPORT_SCHEMA} export with an export ID. Redeploy "
+                       "the app with python -m dbp_mvp deploy --from B3.")
     lot_claims = report.get("lot_claims")
     try:
         if not isinstance(lot_claims, list):
@@ -454,6 +457,10 @@ def publish_model(config, az, outputs, send=fabric.send, sleep=None, out=print):
 
 # ---- the passport app (B6) ---------------------------------------------------------------------------------------
 
+class IntakeConflict(MvpError):
+    """The app's intake container already holds this build ID with other bytes, for example from older rules."""
+
+
 def upload_intake(container, build_id, files, sleep=time.sleep, out=print):
     """Copy a package to <build_id>/ in the app's intake container, the manifest last. Identical blobs are kept; a
     different blob of the same name is refused, because intake blobs are never overwritten."""
@@ -466,8 +473,9 @@ def upload_intake(container, build_id, files, sleep=time.sleep, out=print):
             blob = prefix + name
             if blob in existing:
                 if container.download_blob(blob).readall() != files[name]:
-                    raise MvpError(f"intake/{blob} already exists with other content. Prepare a new build with "
-                                   "python -m dbp_mvp fabric run supply --new-build, then deploy --from B5.")
+                    raise IntakeConflict(f"intake/{blob} already exists with other content. Prepare a new build "
+                                         "with python -m dbp_mvp fabric run supply --new-build, then deploy --from "
+                                         "B5.")
                 continue
             container.upload_blob(blob, files[name], overwrite=False)
             added += 1
@@ -513,13 +521,22 @@ def upload_evidence(post_multipart, app_url, token, folder, uploads):
 def seed_app(config, az, app_url, app_id, container, post=smoke.http_post, post_multipart=smoke.http_post_multipart,
              sleep=time.sleep, output=OUTPUT, out=print, tag=None):
     """Import the series' package into the app and upload its evidence. When the app already has a newer package
-    (for example after output/ was deleted, or for another series), a new build is prepared once and imported."""
+    (for example after output/ was deleted, or for another series), or its intake already holds this build ID with
+    other bytes (for example after the pipeline rules changed), a new build is prepared once and imported."""
     state = prepare(config, output=output, tag=tag)
     token = smoke.app_token(az, app_id)
     rebuilt = False
     while True:
         files = read_folder(simulator.build_paths(output, state)["package"])
-        upload_intake(container, state["build_id"], files, sleep, out)
+        try:
+            upload_intake(container, state["build_id"], files, sleep, out)
+        except IntakeConflict:
+            if rebuilt:
+                raise
+            out(f"  The app's intake already holds {state['build_id']} with other content; preparing a new build.")
+            state = prepare(config, new_build=True, output=output, tag=tag)
+            rebuilt = True
+            continue
         status, body = import_package(post, app_url, token, state["build_id"], state["manifest_sha256"])
         if status == 200:
             break

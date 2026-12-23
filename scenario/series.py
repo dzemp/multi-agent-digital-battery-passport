@@ -6,8 +6,9 @@ B-001 and B-002 use lot LOT-LI-A, whose signed supplier claim names Mine North w
 South. Every other battery uses lot LOT-LI-B, whose documents agree. B-004 also uses cobalt lot LOT-CO-B, about whose
 mine an adverse report arrives; the Supplier agent escalates it to a Compliance case. Every lot's signed claim
 arrives through the app's mock connector; the Supplier agent checks each critical lot once. Added batteries B-101
-onwards are mostly clean, but about a fifth carry a seeded data issue: another mismatched lithium lot, another
-adverse report, an overdrawn nickel lot or a batch without an energy record. Everything is fictional.
+onwards vary: each series draws a data-quality profile, and at its rate added batteries carry a seeded data issue:
+another mismatched lithium lot, another adverse report, an overdrawn nickel lot or a batch without an energy record.
+Everything is fictional.
 """
 
 import hashlib
@@ -38,8 +39,8 @@ class Evidence:
 class Series:
     """The IDs of a series of 5 + extra batteries. Raises ValueError for a tag or size the generator refuses.
 
-    About a fifth of the added batteries carry a seeded data issue (simulator.issue_plan), so a larger series
-    exercises more reviews, compliance cases and pipeline blocks than the story alone. Such a series is varied."""
+    Added batteries can carry seeded data issues (simulator.issue_plan), so a larger series usually exercises more
+    reviews, compliance cases and pipeline blocks than the story alone. A series with any issue is varied."""
 
     def __init__(self, tag=None, extra=0, output=OUTPUT):
         simulator.check_options(extra, tag)

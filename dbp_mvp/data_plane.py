@@ -19,6 +19,7 @@ from .config import ROOT
 APP = ROOT / "app"
 SCHEMA = APP / "sql" / "schema.sql"
 GRANTS = APP / "sql" / "grant-app.sql"
+READ_INDEXES = APP / "sql" / "read-indexes.sql"
 GO = re.compile(r"^\s*GO\s*$", re.MULTILINE | re.IGNORECASE)
 IDENTITY_NAME = re.compile(r"[A-Za-z0-9-]{3,128}")
 BLOCKED_IP = re.compile(r"Client with IP address '([0-9a-fA-F:.]+)' is not allowed")
@@ -131,7 +132,19 @@ def apply_schema(connection, outputs):
     with sql_errors("Creating the schema and the app's database user"):
         run_script(connection, SCHEMA.read_text(encoding="utf-8"))
         run_script(connection, grants)
+        apply_read_indexes(connection)
         return {row["name"]: row["ledger_type_desc"] for row in rows(connection, TABLES_SQL)}
+
+
+def apply_read_indexes(connection):
+    with sql_errors("Installing passport read indexes in place"):
+        cursor = connection.cursor()
+        try:
+            cursor.execute(READ_INDEXES.read_text(encoding="utf-8"))
+            while cursor.nextset():
+                pass
+        finally:
+            cursor.close()
 
 
 def incarnation(connection):

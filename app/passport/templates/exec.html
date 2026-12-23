@@ -65,7 +65,7 @@
   {% if guide %}
     <span class="status tone-info">Guided view: refresh manually</span>
   {% elif live %}
-    <span class="status tone-info">Live: refreshes every 5 seconds</span>
+    <span class="status tone-info">Live: refreshes every {{ refresh }} seconds</span>
     <a class="btn btn-secondary btn-sm" href="/exec?series={{ view.series_id|urlencode }}&amp;live=0">Stop refreshing</a>
   {% else %}
     <a class="btn btn-secondary btn-sm" href="/exec?series={{ view.series_id|urlencode }}&amp;live=1">Live mode</a>

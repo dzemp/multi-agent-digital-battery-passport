@@ -300,8 +300,9 @@ def describe(step, series):
     if kind == "handoff":
         lots = ", ".join(value or [])
         if value and set(value) <= set(series.open_lots):
-            return (f"Nothing: {lots} stay open on purpose in this series (a Reviewer or Compliance Officer may "
-                    "still decide them in the app)")
+            verb, them = ("stays", "it") if len(value) == 1 else ("stay", "them")
+            return (f"Nothing: {lots} {verb} open on purpose in this series (a Reviewer or Compliance Officer may "
+                    f"still decide {them} in the app)")
         return f"Human decision on {lots} (Reviewer: sourcing review; Compliance: case)"
     if kind == "done":
         if series.blocked:

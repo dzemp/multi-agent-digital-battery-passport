@@ -82,6 +82,7 @@ class Settings:
     prices: dict = field(default_factory=dict)  # model token prices; empty means cost is "not measured"
     digest_account_url: str = ""  # Blob account holding the anchored SQL ledger digests
     workbooks: dict = field(default_factory=dict)  # monitoring workbook name -> Azure portal link
+    evaluation: bool = False  # throwaway app that serves injected cases to the evaluation copies of hosted agents
 
     @staticmethod
     def from_env(env=None):
@@ -114,6 +115,7 @@ class Settings:
             prices=prices,
             digest_account_url=env.get("DBP_DIGEST_ACCOUNT_URL", ""),
             workbooks=workbooks,
+            evaluation=env.get("DBP_EVALUATION", "off") == "on",
         )
         if settings.auth_mode not in ("easyauth", "local"):
             raise ValueError("DBP_AUTH_MODE must be easyauth or local")
@@ -127,4 +129,7 @@ class Settings:
             raise ValueError("DBP_BLOBS=azure needs DBP_BLOB_ACCOUNT_URL")
         if settings.agent_mode and (not settings.dts_endpoint or not settings.dts_taskhub):
             raise ValueError("DBP_AGENT_MODE=on needs DBP_DTS_ENDPOINT and DBP_DTS_TASKHUB.")
+        if settings.evaluation and (settings.store != "memory" or settings.blobs != "local" or settings.agent_mode):
+            raise ValueError("DBP_EVALUATION=on accepts injected test cases, so it runs only on a throwaway app: "
+                             "DBP_STORE=memory, DBP_BLOBS=local and DBP_AGENT_MODE=off.")
         return settings

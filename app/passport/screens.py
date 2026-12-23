@@ -21,6 +21,7 @@ A person never publishes here: resolving a hold re-runs the checks; publication 
 
 import re
 import uuid
+from hashlib import sha256
 from pathlib import Path as FilePath
 from urllib.parse import quote
 
@@ -37,6 +38,7 @@ from .settings_store import SettingsAdmin
 
 ID = r"^[A-Za-z0-9-]{1,64}$"
 TEMPLATES = FilePath(__file__).with_name("templates")
+PASSPORT_CSS_VERSION = sha256((TEMPLATES.parent / "static" / "passport.css").read_bytes()).hexdigest()[:16]
 ERRORS = {
     "reason_required": "Write a reason of 5 to 400 characters.",
     "evidence_required": "Choose the corrected document that resolves the concern.",
@@ -62,6 +64,7 @@ SECOND_LIFE_ERRORS = {**ERRORS, "bad_decision": "Choose approve or reject.",
                       "request_not_found": "This second-life request does not exist.",
                       "state_not_allowed": "The passport is no longer awaiting a second-life decision."}
 SECOND_LIFE_READERS = (REVIEWER, OPERATOR)
+LIVE_REFRESH_SECONDS = 30
 QUARANTINE_READERS = (OPERATOR, AUTHORITY)
 PASSPORT_VIEWERS = (OEM, RECYCLER, AUTHORITY, COMPLIANCE)
 CASE_ERRORS = {**ERRORS, "evidence_required": "Choose at least one document that supports the action plan.",
@@ -71,8 +74,10 @@ TITLES = {401: "Please sign in", 403: "You do not have access to this page", 404
 
 
 def environment():
-    return Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=select_autoescape(default=True),
-                       trim_blocks=True, lstrip_blocks=True)
+    env = Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=select_autoescape(default=True),
+                      trim_blocks=True, lstrip_blocks=True)
+    env.globals["passport_css_version"] = PASSPORT_CSS_VERSION
+    return env
 
 
 def install(app, *, service, settings, who, require, events, ledger, staff, admin=None, worker=None, connector=None,
@@ -248,7 +253,7 @@ def install(app, *, service, settings, who, require, events, ledger, staff, admi
         view = exec_views.series_view(service, prices=prices, scope=scope_for(request))
         live = experience.live_mode(request)
         return render(request, "exec.html", title="Passport readiness", view=view, live=live,
-                      refresh=5 if live else None,
+                      refresh=LIVE_REFRESH_SECONDS if live else None,
                       place={"page": "readiness", "series": view.get("series_id")})
 
     def passport_page(request, battery_id, template, scale, place=None):
@@ -362,7 +367,7 @@ def install(app, *, service, settings, who, require, events, ledger, staff, admi
 
     def show_case(request, person, case_id, status=200, error=None, form=None, done=False, msg=""):
         view = exec_views.case_view(service, case_id, person.has_any(deciders),
-                                   record_scope(request, "ComplianceCases", case_id))
+                                   record_scope(request, "ComplianceCases", case_id), person.has_any(staff))
         if view is None:
             return problem(request, 404, message="This compliance case does not exist.")
         return render(request, "compliance.html", status=status, title=f"Compliance case {case_id}", view=view,

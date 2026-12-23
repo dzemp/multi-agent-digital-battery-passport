@@ -157,14 +157,18 @@ class ExecTests(Screens):
         self.assertIn("No model prices are configured", page)
         self.assertNotIn("USD 0", page)
 
-    def test_live_defaults_to_five_seconds_and_can_be_paused_across_navigation(self):
+    def test_live_is_opt_in_and_can_be_paused_across_navigation(self):
         page = self.client.get("/exec", headers=REV).text
-        self.assertIn('http-equiv="refresh" content="5"', page)
-        self.assertIn("Live: refreshes every 5 seconds", page)
+        self.assertNotIn('http-equiv="refresh"', page)
+        self.assertIn("&amp;live=1", page)
+        page = self.client.get("/exec?live=1", headers=REV).text
+        self.assertIn('http-equiv="refresh" content="30"', page)
+        self.assertIn("Live: refreshes every 30 seconds", page)
         self.assertIn("&amp;live=0", page)
+        self.assertIn('http-equiv="refresh" content="30"', self.client.get("/exec", headers=REV).text)
         self.client.get("/exec?live=0", headers=REV)
         self.assertNotIn('http-equiv="refresh"', self.client.get("/exec", headers=REV).text)
-        self.assertIn('http-equiv="refresh" content="5"', self.client.get("/exec?live=1", headers=REV).text)
+        self.client.get("/exec?live=1", headers=REV)
         self.assertNotIn('http-equiv="refresh"', self.client.get(f"/holds/{self.review_id}", headers=REV).text)
 
     def test_unknown_series_never_silently_displays_a_different_series(self):
@@ -194,7 +198,7 @@ class ExecTests(Screens):
                 self.assertEqual(self.client.cookies.get(experience.SERIES_COOKIE), "SERIES-V3")
                 self.assertIsNone(self.client.cookies.get(experience.JOURNEY_COOKIE))
                 self.assertNotIn('class="journey-guide', page.text)
-                self.assertIn('http-equiv="refresh" content="5"', page.text)
+                self.assertNotIn('http-equiv="refresh"', page.text)
                 self.assertNotIn("Your saved production series is no longer available",
                                  self.client.get("/exec", headers=REV).text)
 
@@ -232,6 +236,15 @@ class ExecTests(Screens):
 
 
 class HoldTests(Screens):
+    def test_impacted_batteries_list_held_ones_first_with_trail_and_passport_links(self):
+        page = self.client.get(f"/holds/{self.review_id}", headers=OP).text
+        self.assertIn("2 of 2 on hold now", page)
+        for battery in ("BAT-101", "BAT-102"):
+            self.assertIn(f'href="/trail/{battery}">Decision trail', page)
+            self.assertIn(f'href="/p/{battery}">Passport', page)
+        table = page[page.index('id="impacted"'):]
+        self.assertLess(table.index("BAT-101"), table.index("BAT-102"))
+
     def test_reviewer_sees_claim_and_transport_side_by_side_with_the_difference(self):
         page = self.client.get(f"/holds/{self.review_id}", headers=REV).text
         for text in ("Supplier claim", "Transport record", "Mine North", "Mine South", "Differs", HOLD_REASON,
@@ -622,6 +635,15 @@ class NavigationTests(Screens):
             self.assertIn(text, page)
         self.assertNotIn(f'{hold} aria-current', page)
 
+    def test_sidebar_filters_batteries_by_status_without_javascript(self):
+        page = self.client.get("/exec", headers=OP).text
+        for key, label, count in (("all", "All", 3), ("published", "Published", 1), ("held", "On hold", 2),
+                                  ("blocked", "Inputs incomplete", 0)):
+            self.assertRegex(page, rf'id="bf-{key}" value="{key}"[^>]*>{label} <span class="count">{count}</span>')
+        self.assertIn('id="bf-all" value="all" checked', page)
+        self.assertEqual(page.count('data-filter="held"'), 2)
+        self.assertEqual(page.count('data-filter="published"'), 1)
+
     def test_the_current_page_is_marked_in_the_sidebar(self):
         trail = self.client.get("/trail/BAT-103", headers=REV).text
         self.assertIn('href="/trail/BAT-103" aria-current="page"', trail)
@@ -884,6 +906,18 @@ class RunFigureTests(unittest.TestCase):
         self.assertEqual((record["reason"], record["reason_ai"], record["provenance_id"], record["app_message"]),
                          ("Origins disagree.", True, mark["provenance_id"], "Review opened."))
 
+    def test_decision_model_details_and_application_rationale_are_explicit(self):
+        execution = {"hosting": "decision", "model": "Microsoft-Decision-1.1", "model_version": "1",
+                     "decision_model": "Microsoft-Decision-1.1", "decision_model_version": "1",
+                     "decision_action": "defer", "decision_probability": 0.74, "decision_threshold": 0.8,
+                     "non_ai_fields": ["reason"], "input_tokens": 200, "output_tokens": 1}
+        record = self.record(execution, self.PRICES)
+        self.assertEqual((record["model"], record["model_version"]), ("Microsoft-Decision-1.1", "1"))
+        self.assertEqual((record["decision_action"], record["decision_probability"], record["decision_threshold"]),
+                         ("defer", 0.74, 0.8))
+        self.assertEqual(record["reason_source"], "Application-authored rationale")
+        self.assertFalse(record["reason_ai"])
+
     def test_price_settings_are_validated(self):
         encoded = base64.b64encode(json.dumps(self.PRICES).encode()).decode()
         self.assertEqual(check_prices(decode_b64_json({"DBP_PRICES_B64": encoded}, "DBP_PRICES_B64")), self.PRICES)
@@ -1087,6 +1121,9 @@ class ComplianceScreenTests(Screens):
         self.assertIn('name="decision"', detail)
         self.assertIn("BAT-103", detail)
         self.assertIn("report.json", detail)
+        self.assertIn('href="/p/BAT-103">Passport', detail)
+        self.assertNotIn('href="/trail/BAT-103"', detail)  # the decision trail is staff only
+        self.assertIn('href="/trail/BAT-103">Decision trail', self.client.get(f"/cases/{case_id}", headers=REV).text)
         self.assertNotIn('name="decision"', self.client.get(f"/cases/{case_id}", headers=REV).text)
         self.assertIn("Compliance cases", self.client.get("/exec", headers=REV).text)
         self.assertNotIn("Compliance cases", self.client.get("/exec", headers=OP).text)

@@ -16,7 +16,7 @@ from data import simulator
 from data.aftersales_flow import after_bytes
 from data.package import read_folder
 from dbp_mvp import aftersales
-from passport.agent_contracts import EVENT_FROM, SECTIONS
+from passport.agent_contracts import EVENT_FROM, METHOD, SECTIONS
 from passport.auth import LOCAL_ROLES_HEADER, LOCAL_USER_HEADER
 from passport.blobs import LocalBlobs
 from passport.config import Settings
@@ -54,20 +54,37 @@ class ScriptedDouble:
         elif role == "supplier":
             action, reason, ids = self.supplier(sections["evidence"])
         elif role == "carbon":
-            ready = sections["calculator"]["available"]
+            calculator = sections["calculator"]
+            inputs = calculator.get("inputs") or {}
+            battery, batch, parts = inputs.get("battery") or {}, inputs.get("batch") or {}, inputs.get("parts") or []
+            ready = (calculator.get("available") is True and calculator.get("method") == METHOD
+                     and batch.get("method_version") == METHOD and batch.get("factor_set_version")
+                     and battery.get("allocated_kwh") is not None and bool(parts))
             action, reason = ("calculate", "Factory inputs are complete; request the illustrative calculation.") \
                 if ready else ("defer", "Factory inputs are incomplete; a calculation would invent data.")
         elif role == "issuance":
             gates = sections["gates"]
-            action, reason = ("publish", "All publication gates pass.") if gates["ready"] or self.agree_all else \
-                ("defer", f"Gates fail: {'; '.join(gates['reasons'])}"[:400])
+            action, reason = (
+                ("publish", "All publication gates pass.")
+                if gates.get("ready") is True or self.agree_all
+                else ("defer", (f"Gates fail: "
+                                f"{'; '.join(gates.get('reasons') or ['gate result missing'])}")[:400]))
         elif role == "lifecycle":
             action, reason = self.lifecycle(sections["state"], sections["event"])
             event_id = sections["event"].get("event_id")
             ids = [event_id] if event_id else []
         else:
-            action, reason = "recommend", "Scripted double cites both pinned sources."
-            ids = [s["id"] for s in sections["sources"]]
+            sources = sections["sources"]
+            original = next((s for s in sources if s.get("version") == "original-2023"), None)
+            amendment = next((s for s in sources if s.get("version") == "amendment-2025"), None)
+            if (original and amendment and original.get("text") == "From 18 August 2025"
+                    and amendment.get("text", "").startswith("From 18 August 2027")
+                    and sections["policy"].get("activation") == "human_review_only"):
+                action, reason = "recommend", "Scripted double cites both pinned sources."
+                ids = [original["id"], amendment["id"]]
+            else:
+                action, reason = "defer", "Both pinned sources do not establish the historical date amendment."
+                ids = [s["id"] for s in sources]
         if role == "supplier" and self.foreign_citation:
             ids = ids + list(self.foreign_citation)
         if role == "supplier" and self.force_action:
@@ -100,16 +117,23 @@ class ScriptedDouble:
         return kind, f"Record the routed {kind} event from {event.get('issuer')} for {event.get('battery_id')}."
 
     def supplier(self, evidence):
-        ids = [e["id"] for e in evidence]
         claims = [e for e in evidence if e["kind"] == "corrected_claim"] or \
                  [e for e in evidence if e["kind"] == "supplier_claim"]
         transports = [e for e in evidence if e["kind"] == "transport_record"]
+        ids = [e["id"] for e in evidence if e in claims or e in transports]
         if not claims:
-            return "defer", "A signed supplier claim is needed before the lot can be assessed.", ids
-        kinds = [e["kind"] for e in evidence]
-        if "adverse_report" in kinds and (
-                "audit_report" not in kinds or kinds[::-1].index("adverse_report") < kinds[::-1].index("audit_report")):
-            report = [e for e in evidence if e["kind"] == "adverse_report"][-1]["content"]
+            ids = [e["id"] for e in evidence]
+            return "request_review", "A signed supplier claim is missing; a human Reviewer must assess the record.", ids
+        lot_id = claims[-1]["content"].get("lot_id")
+        relevant_reports = [e for e in evidence if e["kind"] == "adverse_report" and
+                            (e["content"].get("lot_id") == lot_id or lot_id in e["content"].get("related_lot_ids", []))]
+        audits = [e for e in evidence if e["kind"] == "audit_report" and
+                  (e["content"].get("lot_id") == lot_id or lot_id in e["content"].get("related_lot_ids", []))]
+        related = {id(e) for e in claims + transports + relevant_reports + audits}
+        ids = [e["id"] for e in evidence if id(e) in related]
+        if relevant_reports and (not audits or
+                evidence.index(relevant_reports[-1]) > evidence.index(audits[-1])):
+            report = relevant_reports[-1]["content"]
             return "escalate_compliance", (f"An adverse report ({report.get('report_id')}) about "
                                            f"{report.get('subject_site') or 'the mine'} has no later audit; "
                                            "Compliance must decide."), ids

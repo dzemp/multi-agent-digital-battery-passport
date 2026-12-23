@@ -126,18 +126,19 @@ class LocalModeTests(unittest.TestCase):
         with service.store.read() as tx:
             self.assertEqual((tx.select("Packages"), tx.select("Commands")), ([], []))
 
-    def test_report_export_v2(self):
+    def test_report_export_v3(self):
         self.client.post("/packages/import", headers=OP, json={"intake_folder": "BUILD-03", "command_id": "web-imp-2"})
         self.assertEqual(self.client.get("/report/status", headers=REV).status_code, 403)
         self.assertEqual(self.client.get("/report/lot-claims", headers=OP).status_code, 404)
         export = self.client.get("/report/status", headers=OP).json()
         self.assertEqual(set(export), {"schema_version", "export_id", "generated_utc", "rows", "lot_claims",
                                        "data_label"})
-        self.assertEqual((export["schema_version"], export["data_label"]), ("2", "synthetic"))
+        self.assertEqual((export["schema_version"], export["data_label"]), ("3", "synthetic"))
         self.assertRegex(export["export_id"], r"^EXP-[0-9]{8}T[0-9]{6}Z$")
         self.assertRegex(export["generated_utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(len(export["rows"]), 3)
         self.assertEqual(len(export["lot_claims"]), 10)
+        self.assertEqual({r["series_id"] for r in export["rows"] + export["lot_claims"]}, {"SERIES-V3"})
         self.assertEqual({(r["claim_status"], r["case_state"]) for r in export["lot_claims"]}, {("missing", "none")})
 
 
@@ -181,6 +182,51 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Settings.from_env({"DBP_STORE": "sql"})
         self.assertEqual(Settings.from_env({}).auth_mode, "easyauth")
+
+    def test_evaluation_runs_only_on_a_throwaway_store(self):
+        self.assertTrue(Settings.from_env({"DBP_EVALUATION": "on"}).evaluation)
+        for unsafe in ({"DBP_STORE": "sql", "DBP_SQL_SERVER": "s", "DBP_SQL_DATABASE": "d"},
+                       {"DBP_BLOBS": "azure", "DBP_BLOB_ACCOUNT_URL": "https://b"},
+                       {"DBP_AGENT_MODE": "on", "DBP_DTS_ENDPOINT": "https://d", "DBP_DTS_TASKHUB": "h"}):
+            with self.subTest(unsafe=unsafe), self.assertRaisesRegex(ValueError, "throwaway"):
+                Settings.from_env({"DBP_EVALUATION": "on", **unsafe})
+
+
+class EvaluationAppTests(unittest.TestCase):
+    AGENT = {"x-local-user": "supplier-eval", "x-local-roles": "Passport.Agent.Supplier"}
+    CONTEXT = {"evidence": [{"id": "ev-1", "kind": "supplier_claim"}], "reviews": []}
+
+    def client(self, **settings):
+        service, _blobs = helpers.new_service()
+        return TestClient(create_app(Settings(auth_mode="local", worker=False, **settings), service))
+
+    def test_injected_case_is_served_to_the_hosted_agent_and_its_reads_recorded(self):
+        client = self.client(evaluation=True)
+        created = client.post("/evaluation/tasks", headers=OP, json={
+            "role": "supplier", "case_id": "supplier-heldout-1", "context": self.CONTEXT})
+        self.assertEqual(created.status_code, 201, created.text)
+        task, attempt = created.json()["task_id"], created.json()["attempt_id"]
+        read = client.get(f"/agents/tasks/{task}/evidence", params={"attempt_id": attempt}, headers=self.AGENT)
+        self.assertEqual(read.json(), self.CONTEXT["evidence"])
+        unknown = client.get(f"/agents/tasks/{task}/reviews", params={"attempt_id": "0" * 32}, headers=self.AGENT)
+        self.assertEqual(unknown.status_code, 403)
+        reads = client.get(f"/evaluation/tasks/{task}/reads", params={"attempt_id": attempt}, headers=OP)
+        self.assertEqual(reads.json()["sections"], ["evidence"])
+        self.assertEqual(client.post("/agents/supplier/run", headers=OP, json={"subject": "LOT-A"}).status_code, 409)
+
+    def test_cases_are_checked_and_need_an_operator(self):
+        client = self.client(evaluation=True)
+        body = {"role": "supplier", "case_id": "c-1", "context": self.CONTEXT}
+        self.assertEqual(client.post("/evaluation/tasks", headers=REV, json=body).status_code, 403)
+        for bad in ({**body, "role": "carbon"}, {**body, "context": {"evidence": []}}, {**body, "case_id": "C 1"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(client.post("/evaluation/tasks", headers=OP, json=bad).status_code, 422)
+
+    def test_a_normal_app_has_no_evaluation_endpoints(self):
+        client = self.client()
+        body = {"role": "supplier", "case_id": "c-1", "context": self.CONTEXT}
+        self.assertEqual(client.post("/evaluation/tasks", headers=OP, json=body).status_code, 404)
+        self.assertEqual(client.get("/agents/tasks/ev-1/evidence", headers=self.AGENT).status_code, 409)
 
 
 if __name__ == "__main__":

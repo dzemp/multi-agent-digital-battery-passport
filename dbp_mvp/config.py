@@ -31,9 +31,14 @@ FABRIC_SKUS = ("F2", "F4", "F8", "F16", "F32", "F64")
 # Must cover every model in app/passport/agent_contracts.py ROLES (checked by tests/test_infra.py).
 # DataZoneStandard processes prompts within the location's Microsoft-defined data zone (the EU zone for swedencentral).
 DEFAULT_MODELS = (
-    {"name": "gpt-6.1-sol", "version": "2026-09-29", "sku": "DataZoneStandard", "capacity": 200},
-    {"name": "gpt-5.6-luna", "version": "2026-07-09", "sku": "DataZoneStandard", "capacity": 200},
-    {"name": "gpt-5.6-terra", "version": "2026-07-09", "sku": "DataZoneStandard", "capacity": 200},
+    {"name": "gpt-6.1-sol", "model_name": "gpt-6.1-sol", "format": "OpenAI", "version": "2026-09-29",
+     "sku": "DataZoneStandard", "capacity": 200},
+    {"name": "gpt-5.6-luna", "model_name": "gpt-5.6-luna", "format": "OpenAI", "version": "2026-07-09",
+     "sku": "DataZoneStandard", "capacity": 200},
+    {"name": "gpt-5.6-terra", "model_name": "gpt-5.6-terra", "format": "OpenAI", "version": "2026-07-09",
+     "sku": "DataZoneStandard", "capacity": 200},
+    {"name": "decision-1.1", "model_name": "Microsoft-Decision-1.1", "format": "Microsoft",
+     "version": "1", "sku": "DataZoneStandard", "capacity": 500},
 )
 
 REQUIRED = ("subscription_id", "operator_upn", "prefix", "client_ip")
@@ -55,7 +60,7 @@ DEFAULTS = {
     "prices_file": "",
 }
 SCENARIOS = {"evaluation": False, "credential_negatives": False}
-MODEL_KEYS = {"name", "version", "sku", "capacity"}
+MODEL_KEYS = {"name", "model_name", "format", "version", "sku", "capacity"}
 PRICE_KEYS = {"currency", "source", "models"}
 TOKEN_PRICES = ("input_per_million", "output_per_million")
 
@@ -68,6 +73,8 @@ TIME_ZONE = re.compile(r"[A-Za-z][A-Za-z0-9 .+()-]{1,63}")
 REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 SUBFOLDER = re.compile(r"[A-Za-z0-9._/-]{0,200}")
 MODEL_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,63}")
+RESERVED_NAME = re.compile(r"microsoft|windows")  # Azure's ContainsReservedWord check on deployment names
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{1,63}")
 MODEL_VERSION = re.compile(r"[A-Za-z0-9.-]{1,32}")
 SKU = re.compile(r"[A-Za-z]{2,32}")
 UNSAFE_URL = set('&|<>^%"\'\\` \t\r\n')
@@ -206,7 +213,8 @@ class Config:
             "enableNatGateway": self.enable_nat_gateway,
             "enableAlerts": self.enable_alerts,
             "alertEmail": self.alert_email,
-            "models": [{"name": m["name"], "model": {"format": "OpenAI", "name": m["name"], "version": m["version"]},
+            "models": [{"name": m["name"], "model": {"format": m["format"], "name": m["model_name"],
+                                                      "version": m["version"]},
                         "sku": {"name": m["sku"], "capacity": m["capacity"]}} for m in self.models],
         }
 
@@ -241,8 +249,8 @@ class Config:
             lines.append(f"prices = {_toml(values['prices'])}")
         lines += ["", "[scenarios]"] + [f"{key} = {_toml(value)}" for key, value in values["scenarios"].items()]
         for model in values["models"]:
-            lines += ["", "[[models]]"] + [f"{key} = {_toml(model[key])}" for key in ("name", "version", "sku",
-                                                                                       "capacity")]
+            lines += ["", "[[models]]"] + [f"{key} = {_toml(model[key])}" for key in
+                                           ("name", "model_name", "format", "version", "sku", "capacity")]
         return "\n".join(lines) + "\n"
 
 
@@ -392,10 +400,18 @@ def _models(raw, problems):
         label = f"models #{index}"
         if set(model) - MODEL_KEYS:
             problems.append(f"{label}: unknown key(s) " + ", ".join(sorted(set(model) - MODEL_KEYS)))
-        entry = {"name": model.get("name"), "version": model.get("version"),
+        entry = {"name": model.get("name"), "model_name": model.get("model_name", model.get("name")),
+                 "format": model.get("format", "OpenAI"), "version": model.get("version"),
                  "sku": model.get("sku", "DataZoneStandard"), "capacity": model.get("capacity")}
         if not isinstance(entry["name"], str) or not MODEL_NAME.fullmatch(entry["name"]):
             problems.append(f"{label}: name must be a model name such as gpt-5.4")
+        elif RESERVED_NAME.search(entry["name"]):
+            problems.append(f"{label}: Azure refuses deployment names containing 'microsoft' or 'windows'; "
+                            "use a name such as decision-1.1")
+        if not isinstance(entry["model_name"], str) or not MODEL_ID.fullmatch(entry["model_name"]):
+            problems.append(f"{label}: model_name must be a catalog name such as gpt-5.4")
+        if entry["format"] not in ("OpenAI", "Microsoft"):
+            problems.append(f"{label}: format must be OpenAI or Microsoft")
         if not isinstance(entry["version"], str) or not MODEL_VERSION.fullmatch(entry["version"]):
             problems.append(f"{label}: version must be a model version such as 2026-03-05")
         if not isinstance(entry["sku"], str) or not SKU.fullmatch(entry["sku"]):

@@ -1,6 +1,6 @@
 """The optional Power BI semantic model passport-measures (Direct Lake on the reporting lakehouse's Delta tables
 success_measures, measures_by_plant, supplier_completeness, passport_status_current and lot_claim_status_current,
-reached through its SQL analytics endpoint) and the six-page PBIR report passport-measures bound to it by semantic
+reached through its SQL analytics endpoint) and the seven-page PBIR report passport-measures bound to it by semantic
 model ID (overview, readiness, suppliers and cases, footprint, a finance page on readiness and value, and trust and
 gaps). Neither has been deployed to a tenant yet, and the DAX measures have not been evaluated by an engine.
 

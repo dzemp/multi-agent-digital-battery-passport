@@ -57,6 +57,10 @@ def export_probe():
         with TestClient(app) as client:
             response = client.get("/exec", headers={"x-local-user": PRIVATE, "x-local-roles": ""})
             assert response.status_code == 403
+            response = client.get("/passports", headers={
+                "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+            })
+            assert response.status_code == 200 and 'desc="4 queries"' in response.headers["server-timing"]
             app.state.events.snapshots(force=True)
             # Business events must survive an unsampled request and still carry its correlation ID.
             with trace.get_tracer("export-test").start_as_current_span("unsampled") as span:
@@ -92,7 +96,7 @@ class ConfiguredExportTests(unittest.TestCase):
                     f"InstrumentationKey=00000000-0000-0000-0000-000000000001;IngestionEndpoint={endpoint}",
                 "APPLICATIONINSIGHTS_STATSBEAT_DISABLED_ALL": "true",
                 "APPLICATIONINSIGHTS_SDKSTATS_DISABLED": "true",
-                "OTEL_TRACES_SAMPLER": "always_off",
+                "OTEL_TRACES_SAMPLER": "parentbased_always_off",
             })
             try:
                 result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--export-probe"],
@@ -108,6 +112,13 @@ class ConfiguredExportTests(unittest.TestCase):
                               ["access.denied", "passport.series.snapshot", "passport.plant.snapshot",
                                "passport.plant.snapshot", "agent.run", "agent.run"])
         self.assertNotIn(PRIVATE, json.dumps(server.envelopes))
+        requests = [e["data"]["baseData"] for e in server.envelopes if e["data"]["baseType"] == "RequestData"]
+        passports = next(row for row in requests if row["name"] == "GET /passports")
+        measures = passports["measurements"]
+        self.assertEqual(measures["db.read_queries"], 4)
+        self.assertEqual(measures["db.read_contexts"], 1)
+        self.assertGreaterEqual(measures["db.read_ms"], 0)
+        self.assertEqual(measures["db.connect_ms"], 0)
         self.assertEqual(len({row["properties"]["event_id"] for row in rows}), 6)
         for event, row in zip(events, rows, strict=True):
             self.assertEqual(event["tags"]["ai.cloud.role"], "passport-app")

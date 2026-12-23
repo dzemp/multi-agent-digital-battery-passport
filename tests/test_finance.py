@@ -104,7 +104,7 @@ class ExecutiveReportTests(unittest.TestCase):
         cls.folder = cls.builder.HERE
 
     def test_report_colors_match_the_passport_app(self):
-        stylesheet = (ROOT / "app" / "passport" / "templates" / "base.html").read_text(encoding="utf-8")
+        stylesheet = (ROOT / "app" / "passport" / "static" / "passport.css").read_text(encoding="utf-8")
         tokens = dict(re.findall(r"--([\w-]+):\s*(#[0-9A-Fa-f]{6})", stylesheet))
         theme = self.builder.theme()
         self.assertEqual(theme["background"], tokens["page"])

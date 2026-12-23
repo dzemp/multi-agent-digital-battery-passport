@@ -5,13 +5,15 @@ Agent output is always labelled as a proposal; the application's own checks are 
 """
 
 import json
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from . import access, domain, lifecycle, metrics, prompt_shields, provenance
 from .provenance import AI_HOSTING, SCRIPTED_HOSTING
-from .service import EVIDENCE_KINDS, MAX_JSON_EVIDENCE_BYTES
+from .reads import PassportReads, group_rows
+from .service import EVIDENCE_KINDS, MAX_JSON_EVIDENCE_BYTES, OUTBOX_SUMMARY
 from .store import parse_utc
 
 NOT_MEASURED = "not measured"
@@ -63,6 +65,9 @@ STATUS = {  # code -> (text, tone)
 }
 SHORT_STATUS = {"published": "Published", "published_outdated": "Update pending", "held": "On hold",
                 "blocked": "Inputs incomplete", "pending": "Awaiting checks"}
+# Sidebar battery filter: (key, label). A published passport awaiting an update still counts as published.
+NAV_FILTERS = (("all", "All"), ("published", "Published"), ("held", "On hold"), ("blocked", "Inputs incomplete"))
+NAV_FILTER_OF = {"published": "published", "published_outdated": "published", "held": "held", "blocked": "blocked"}
 PUBLIC_NOT_ISSUED = "Not yet issued - evidence under review"
 LEDGER_TITLES = {"verified": "Ledger verified",
                  "chain_verified_anchor_pending": "Ledger chain verified - anchor pending",
@@ -152,6 +157,18 @@ def price_of(prices, model, tokens_in, tokens_out):
     return tokens_in / 1e6 * entry["input_per_million"] + tokens_out / 1e6 * entry["output_per_million"]
 
 
+def price_execution(prices, execution):
+    """Price each model separately; a combined total is known only when every model has usage and a price."""
+    usage = execution.get("model_usage")
+    if not isinstance(usage, list):
+        return price_of(prices, execution.get("model"), execution.get("input_tokens"), execution.get("output_tokens"))
+    costs = [price_of(prices, item.get("model"), item.get("input_tokens"), item.get("output_tokens"))
+             for item in usage if isinstance(item, dict)]
+    if not usage or len(costs) != len(usage) or any(cost is None for cost in costs):
+        return None
+    return sum(costs)
+
+
 def run_record(task, result_row, prices):
     body = json.loads(result_row["result_json"]) if result_row else None
     execution = (body or {}).get("execution") or {}
@@ -169,7 +186,7 @@ def run_record(task, result_row, prices):
         label = "Agent proposal"
     tokens_in, tokens_out = execution.get("input_tokens"), execution.get("output_tokens")
     measured = tokens_in is not None and tokens_out is not None
-    cost = price_of(prices, execution.get("model"), tokens_in, tokens_out)
+    cost = price_execution(prices, execution)
     decision = (body or {}).get("decision") or {}
     marks = {m.get("field"): m for m in (body or {}).get("provenance") or [] if isinstance(m, dict)}
     reason = decision.get("reason") or ""
@@ -178,6 +195,14 @@ def run_record(task, result_row, prices):
     origin = ("Automatic application workflow" if actor == "workflow:application-event" else
               f"Operator/API request by {person(actor)}" if actor else "Not recorded")
     completed = result_row.get("recorded_utc") if result_row else None
+    model_names = [str(execution["model"])] if execution.get("model") else []
+    model_versions = [str(execution["model_version"])] if execution.get("model_version") else []
+    if execution.get("decision_model") and execution["decision_model"] not in model_names:
+        model_names.append(str(execution["decision_model"]))
+        if execution.get("decision_model_version"):
+            model_versions.append(str(execution["decision_model_version"]))
+    decision_action = execution.get("decision_action")
+    language_model_action = execution.get("language_model_action")
     return {
         "task_id": task["task_id"], "role": role, "role_title": ROLE_TITLES.get(role, role.title()),
         "subject": task["subject"], "at": task["created_utc"], "when": when(task["created_utc"]),
@@ -185,8 +210,18 @@ def run_record(task, result_row, prices):
         ("Not recorded" if result_row else "No result yet"),
         "code": code, "text": text, "short": short, "tone": tone, "refused": refused, "label": label,
         "is_ai": hosting in AI_HOSTING, "scripted": hosting in SCRIPTED_HOSTING, "autonomy": AUTONOMY.get(role, ""),
-        "model": execution.get("model") or "not recorded",
-        "model_version": execution.get("model_version") or "",
+        "model": " + ".join(dict.fromkeys(model_names)) or "not recorded",
+        "model_version": " + ".join(dict.fromkeys(model_versions)),
+        "decision_model": execution.get("decision_model"),
+        "decision_action": decision_action,
+        "decision_probability": execution.get("decision_probability"),
+        "decision_threshold": execution.get("decision_threshold"),
+        "decision_agreement": (language_model_action == decision_action
+                               if language_model_action is not None and decision_action is not None else None),
+        "language_model_action": language_model_action,
+        "reason_source": ("Application-authored rationale" if "reason" in execution.get("non_ai_fields", ())
+                          else "Scripted agent reasoning (not AI)" if hosting in SCRIPTED_HOSTING
+                          else "Agent reasoning"),
         "tokens": f"{tokens_in:,} in / {tokens_out:,} out" if measured else NOT_MEASURED,
         "token_total": tokens_in + tokens_out if measured else None,
         "latency": f"{execution['latency_ms']:,} ms" if execution.get("latency_ms") is not None else NOT_MEASURED,
@@ -194,7 +229,7 @@ def run_record(task, result_row, prices):
         "cost": money(cost, prices["currency"]) if cost is not None else NOT_MEASURED,
         "reason": reason,
         "reason_ai": bool(reason) and (marks["reason"]["ai_generated"] if "reason" in marks
-                                       else provenance.ai_generated(execution)),
+                                       else provenance.ai_generated(execution, "reason")),
         "provenance_id": (marks.get("reason") or {}).get("provenance_id") or "",
         "app_message": (body or {}).get("message") or "",
         "check": CHECKS.get(role, ""),
@@ -243,7 +278,8 @@ def series_label(series_id):
 
 
 def all_series(tx):
-    packages = sorted(tx.select("Packages"), key=lambda p: (p["build_sequence"], p["imported_utc"]))
+    packages = sorted(tx.select("Packages", columns=("build_id", "series_id", "build_sequence", "imported_utc")),
+                      key=lambda p: (p["build_sequence"], p["imported_utc"]))
     ordered = []
     for package in reversed(packages):
         if package["series_id"] not in ordered:
@@ -259,6 +295,7 @@ class SeriesScope:
     produced: set
     batteries: set
     lots: set
+    states: list
 
     @property
     def all(self):
@@ -276,37 +313,51 @@ class SeriesScope:
         return self.all or value in getattr(self, group)
 
 
+def scope_members(tx, packages, series_id=None):
+    by_build = {p["build_id"]: p["series_id"] for p in packages
+                if series_id in (None, "all", p["series_id"])}
+    links = tx.select("PassportLinks", link_type="successor", columns=("battery_id", "linked_id"))
+    members, lots = defaultdict(set), defaultdict(set)
+    if series_id != "all":
+        for r in tx.select("PackageBatteries", build_id=set(by_build), columns=("build_id", "battery_id")):
+            members[by_build[r["build_id"]]].add(r["battery_id"])
+    for r in tx.select("PackageLots", build_id=set(by_build), columns=("build_id", "lot_id")):
+        lots[by_build[r["build_id"]]].add(r["lot_id"])
+    successors = {r["linked_id"] for r in links}
+    produced = {key: ids - successors for key, ids in members.items()}
+    linked = group_rows(links, "battery_id")
+    for ids in members.values():
+        pending = list(ids)
+        while pending:
+            for link in linked.get(pending.pop(), ()):
+                child = link["linked_id"]
+                if child not in ids:
+                    ids.add(child)
+                    pending.append(child)
+    return members, lots, produced, successors
+
+
 def production_scope(service, series_id=None, battery=None, lot=None):
     """Resolve actual package membership, including successors; a tag's spelling is not membership."""
     with service.store.read() as tx:
         ordered, packages = all_series(tx)
-        states = {s["battery_id"]: s for s in tx.select("PassportState")}
-        links = tx.select("PassportLinks", link_type="successor")
-        members, lots = {}, {}
-        for package in packages:
-            key = package["series_id"]
-            members.setdefault(key, set()).update(
-                r["battery_id"] for r in tx.select("PackageBatteries", build_id=package["build_id"]))
-            lots.setdefault(key, set()).update(
-                r["lot_id"] for r in tx.select("PackageLots", build_id=package["build_id"]))
-        successors = {link["linked_id"] for link in links}
-        produced = {key: ids - successors for key, ids in members.items()}
-        for ids in members.values():
-            while additions := {link["linked_id"] for link in links if link["battery_id"] in ids} - ids:
-                ids.update(additions)
+        default = ordered[0] if ordered else "all"
+        if series_id is None and battery is None and lot is None:
+            series_id = default
+        members, lots, produced, successors = scope_members(tx, packages, series_id)
         if series_id is None:
-            series_id = next((key for key in ordered if battery in members[key] or lot in lots[key]),
-                             ordered[0] if ordered else "all")
+            series_id = next((key for key in ordered if battery in members[key] or lot in lots[key]), default)
         if series_id == "all":
-            battery_ids, lot_ids = set(states), set().union(*lots.values())
+            states = tx.select("PassportState")
+            battery_ids, lot_ids = {s["battery_id"] for s in states}, set().union(*lots.values())
             produced_ids = battery_ids - successors
         else:
-            battery_ids, lot_ids = members.get(series_id, set()), lots.get(series_id, set())
-            produced_ids = produced.get(series_id, set())
-        lot_ids.update(x for b in battery_ids if b in states for x in domain.split_ids(states[b]["lot_ids"]))
+            battery_ids, lot_ids, produced_ids = members[series_id], lots[series_id], produced.get(series_id, set())
+            states = tx.select("PassportState", battery_id=battery_ids)
+        lot_ids.update(x for state in states for x in domain.split_ids(state["lot_ids"]))
         return SeriesScope(series_id, ordered,
                            {p["build_id"] for p in packages if series_id == "all" or p["series_id"] == series_id},
-                           produced_ids, battery_ids, lot_ids)
+                           produced_ids, battery_ids, lot_ids, states)
 
 
 def lot_evidence_state(rows):
@@ -356,7 +407,7 @@ def batteries_text(count):
     return f"{count} batter{'ies' if count != 1 else 'y'}"
 
 
-def next_action(service, scope, batteries, holds, open_cases, valid, total):
+def next_action(requests, batteries, holds, open_cases, valid, total):
     """The one thing a person should do next in the selected scope, in the order the story needs it: sourcing holds,
     compliance cases, second-life requests, then a published passport. The agents work in between; people decide."""
     if holds:
@@ -370,10 +421,11 @@ def next_action(service, scope, batteries, holds, open_cases, valid, total):
         return {"text": f"Review the compliance case on {first['lot_id']}", "url": f"/cases/{first['case_id']}",
                 "why": f"A sourcing risk still needs a human decision: {batteries_text(len(held))} stay held until a "
                        "Compliance Officer decides. The agents cannot clear this case."}
-    requests = [r for r in second_life_rows(service, scope) if r["open"]]
+    requests = sorted((r for r in requests if r["status"] == "pending"), key=lambda r: r["requested_utc"])
     if requests:
-        first = requests[-1]
-        return {"text": f"Decide the second-life request for {first['battery_id']}", "url": first["url"],
+        first = requests[0]
+        return {"text": f"Decide the second-life request for {first['battery_id']}",
+                "url": f"/second-life/{first['request_id']}",
                 "why": f"An operator asks to repurpose battery {first['battery_id']} for a second life. A person "
                        "approves or rejects it; the application then issues the successor passport."}
     if total and valid == total:
@@ -396,28 +448,28 @@ def next_action(service, scope, batteries, holds, open_cases, valid, total):
 
 def series_view(service, series_id=None, prices=None, scope=None):
     scope = scope or production_scope(service, series_id)
+    if not scope.produced:
+        return {"empty": True, "series_id": scope.series_id}
     now = now_of(service)
+    states = scope.states
+    used = {lot for s in states for lot in domain.split_ids(s["lot_ids"])}
     with service.store.read() as tx:
-        if not scope.produced:
-            return {"empty": True, "series_id": scope.series_id}
-        battery_ids = sorted(scope.batteries)
-        states = [s for s in (tx.get("PassportState", b) for b in battery_ids) if s]
-        used = {lot for s in states for lot in domain.split_ids(s["lot_ids"])}
-        lots = sorted(lot for lot in used if tx.select("Evidence", lot_id=lot) or tx.select("Reviews", lot_id=lot))
-        evidence = {lot: tx.select("Evidence", lot_id=lot) for lot in lots}
-        supplier_facts = {lot: sorted(tx.select("AgentFacts", kind="supplier", subject=lot),
-                                      key=lambda f: f["recorded_utc"]) for lot in lots}
-        reviews = [r for lot in lots for r in tx.select("Reviews", lot_id=lot)]
-        subjects = set(lots) | scope.batteries
-        tasks = [t for t in tx.select("AgentTasks") if t["subject"] in subjects]
-        results = {t["task_id"]: tx.get("AgentResults", t["task_id"]) for t in tasks}
-        carbon = {b: [f for f in tx.select("AgentFacts", kind="carbon", subject=b)] for b in battery_ids}
-        receipts = {s["battery_id"]: service._views(tx, s) for s in states}
-        open_cases = [c for lot in sorted(used) for c in tx.select("ComplianceCases", lot_id=lot)
-                      if c["status"] == "open"]
-    every = service.report_rows()
-    report = [r for r in every if r["battery_id"] in battery_ids]
-    measured = metrics.measures(report, [r for r in service.lot_claim_rows() if r["lot_id"] in used])
+        reads = PassportReads(tx, scope.batteries, states)
+        evidence = group_rows(tx.select("Evidence", lot_id=used), "lot_id")
+        review_groups = group_rows(tx.select("Reviews", lot_id=used), "lot_id")
+        lots = sorted(evidence.keys() | review_groups.keys())
+        supplier_facts = group_rows(tx.select("AgentFacts", kind="supplier", subject=lots), "subject")
+        reviews = [r for lot in lots for r in review_groups[lot]]
+        tasks = tx.select("AgentTasks", subject=set(lots) | scope.batteries,
+                          columns=("task_id", "role", "subject", "actor", "created_utc"))
+        results = {r["task_id"]: r for r in tx.select("AgentResults", task_id={t["task_id"] for t in tasks})}
+        carbon = group_rows(tx.select("AgentFacts", kind="carbon", subject=scope.batteries,
+                                     columns=("subject", "data_json", "recorded_utc")), "subject")
+        receipts = reads.publications
+        open_cases = tx.select("ComplianceCases", lot_id=used, status="open", order_by=("lot_id",))
+        report, lot_claims = reads.report(lot_claim_ids=used)
+        requests = reads.requests
+    measured = metrics.measures(report, lot_claims)
     batteries = []
     for state in states:
         status = battery_status(state)
@@ -451,14 +503,16 @@ def series_view(service, series_id=None, prices=None, scope=None):
         open_review = next((h for h in holds if h["lot_id"] == lot), None)
         lot_batteries = [b for b in batteries if lot in b["lots"]]
         lot_rows.append({"lot_id": lot, "url": f"/lots/{lot}", "evidence": lot_evidence_state(evidence[lot]),
-                         "supplier": supplier_state(supplier_facts[lot], evidence[lot]),
+                         "supplier": supplier_state(sorted(supplier_facts[lot], key=lambda f: f["recorded_utc"]),
+                                                    evidence[lot]),
                          "hold": open_review,
                          "batteries": [b["battery_id"] for b in lot_batteries],
                          "battery_links": [{"battery_id": b["battery_id"], "url": b["public_url"]}
                                            for b in lot_batteries]})
-    runs = sorted((run_record(t, results[t["task_id"]], prices) for t in tasks), key=lambda r: (r["at"], r["task_id"]))
+    runs = sorted((run_record(t, results.get(t["task_id"]), prices) for t in tasks),
+                  key=lambda r: (r["at"], r["task_id"]))
     totals = run_totals(runs, prices, published)
-    action = next_action(service, scope, batteries, holds, open_cases, valid, total)
+    action = next_action(requests, batteries, holds, open_cases, valid, total)
     return {
         "empty": False, "series_id": scope.series_id, "series": series_label(scope.series_id),
         "scope_label": scope.label, "now": when(now),
@@ -517,15 +571,17 @@ def nav_view(service, series=None, battery=None, lot=None, scope=None):
     scope = scope or production_scope(service, series, battery, lot)
     now = now_of(service)
     with service.store.read() as tx:
-        states = {s["battery_id"]: s for s in tx.select("PassportState")}
-        rows = [states[b] for b in sorted(scope.batteries) if b in states]
-        reviews = [r for r in tx.select("Reviews") if scope.includes(r["lot_id"], "lots")]
+        rows = scope.states
+        reviews = tx.select("Reviews", **({} if scope.all else {"lot_id": scope.lots}))
     batteries = []
     for state in rows:
         status = battery_status(state)
         batteries.append({"battery_id": state["battery_id"], "status": SHORT_STATUS[status["code"]],
                           "tone": status["tone"], "public_url": f"/p/{state['battery_id']}",
-                          "trail_url": f"/trail/{state['battery_id']}"})
+                          "trail_url": f"/trail/{state['battery_id']}",
+                          "filter": NAV_FILTER_OF.get(status["code"], "other")})
+    filters = [{"key": key, "label": label, "count": len(batteries) if key == "all" else
+                sum(1 for b in batteries if b["filter"] == key)} for key, label in NAV_FILTERS]
     produced = [s for s in rows if s["battery_id"] in scope.produced]
     valid = sum(1 for s in produced if battery_status(s)["code"] == "published")
     open_reviews = sorted((r for r in reviews if r["status"] == "open"), key=lambda r: r["opened_utc"])
@@ -537,46 +593,87 @@ def nav_view(service, series=None, battery=None, lot=None, scope=None):
                "text": "Resolved"} for r in resolved]
     return {"series_id": scope.series_id, "series": scope.label if rows else None,
             "readiness_url": "/exec",
-            "batteries": batteries, "holds": holds, "open_holds": len(open_reviews),
+            "batteries": batteries, "battery_filters": filters, "holds": holds, "open_holds": len(open_reviews),
             "progress": {"text": f"{valid}/{len(produced)}",
                          "label": f"{valid} of {len(produced)} batteries have a valid passport"} if rows else None}
 
 
-def series_snapshot(service, series_id=None):
-    """Numbers for the passport.series.snapshot event. holds_open counts held batteries."""
-    now = now_of(service)
-    view = series_view(service, series_id)
-    if view["empty"]:
-        return None
+def series_snapshots(service, series_id=None, *, limit=1):
+    """Load metrics inputs once; snapshots do not need agent decisions or rendered screen data."""
     with service.store.read() as tx:
-        outbox = [o for o in tx.select("Outbox") if o["status"] in ("pending", "processing")]
-        tasks = [t for t in tx.select("AgentTasks")
-                 if t["subject"] in {subject for b in view["batteries"] for subject in (b["battery_id"], *b["lots"])}]
+        ordered, packages = all_series(tx)
+        selected = ordered[:limit] if series_id is None else [series_id]
+        if not selected:
+            return []
+        all_selected = series_id == "all"
+        picked = [p for p in packages if p["series_id"] in selected]
+        members, _, produced, successors = scope_members(tx, picked, "all" if all_selected else None)
+        ids = None if all_selected else set().union(*members.values())
+        reads = PassportReads(tx, ids)
+        states = {s["battery_id"]: s for s in reads.states}
+        if all_selected:
+            members["all"], produced["all"] = set(states), set(states) - successors
+        if not any(produced.values()):
+            return []
+        lots = {b: domain.split_ids(s["lot_ids"]) for b, s in states.items()}
+        used = set().union(*lots.values())
+        report, lot_claims = reads.report(lot_claim_ids=used)
+        by_battery = {r["battery_id"]: r for r in report}
+        by_lot = {row["lot_id"]: row for row in lot_claims}
+        outbox = tx.select("Outbox", status=("pending", "processing"), columns=("created_utc",))
+        tasks = tx.select("AgentTasks", subject=states.keys() | used, columns=("subject", "created_utc"))
+        reviews = group_rows(tx.select("Reviews", lot_id=used, status="open",
+                                       columns=("review_id", "lot_id", "opened_by", "opened_utc")), "lot_id")
+        cases = group_rows(tx.select("ComplianceCases", lot_id=used, status="open",
+                                     columns=("lot_id", "opened_utc", "reopened_utc")), "lot_id")
+    now = now_of(service)
     latest_work = {}
     for task in tasks:
-        for battery in view["batteries"]:
-            if battery["successor"] or task["subject"] not in (battery["battery_id"], *battery["lots"]):
-                continue
-            latest_work[battery["battery_id"]] = max(
-                task["created_utc"], latest_work.get(battery["battery_id"], task["created_utc"]))
-    stuck_batteries = sum(
-        battery["status"]["code"] == "pending" and battery["battery_id"] in latest_work and
-        minutes_between(latest_work[battery["battery_id"]], now) > 15
-        for battery in view["batteries"])
+        subject, created = task["subject"], task["created_utc"]
+        latest_work[subject] = max(created, latest_work.get(subject, created))
+    work = {b: max((latest_work.get(key, "") for key in (b, *lots[b])), default="") for b in states}
+    statuses = {b: battery_status(s)["code"] for b, s in states.items()}
     oldest_outbox = max((minutes_between(o["created_utc"], now) for o in outbox), default=0)
-    measured = view["measures"]
-    return {"series_id": view["series_id"], "total_batteries": view["progress"]["total"],
-            "published_valid": view["progress"]["valid"], "holds_open": view["progress"]["held"],
-            "stuck_batteries": stuck_batteries,
-            "oldest_hold_minutes": max((h["age_minutes"] for h in view["holds"]), default=0),
+    snapshots = []
+    for selected_id in selected:
+        if not produced.get(selected_id):
+            continue
+        batteries = sorted(members[selected_id] & states.keys())
+        originals = produced[selected_id] & states.keys()
+        lot_ids = set().union(*(lots[b] for b in batteries))
+        measured = metrics.measures([by_battery[b] for b in batteries],
+                                    [by_lot[lot] for lot in sorted(lot_ids) if lot in by_lot])
+        open_reviews = sorted((r for lot in sorted(lot_ids) for r in reviews[lot]),
+                              key=lambda r: r["opened_utc"])
+        holds = [{"review_id": r["review_id"], "lot_id": r["lot_id"], "url": f"/holds/{r['review_id']}",
+                  "batteries": [b for b in batteries if r["lot_id"] in lots[b]],
+                  "actor_role": actor_role(r["opened_by"]), "opened_by": opened_by_text(r["opened_by"]),
+                  "age_minutes": minutes_between(r["opened_utc"], now)} for r in open_reviews]
+        for hold in holds:
+            hold["age"] = age_text(hold["age_minutes"])
+        open_cases = [c for lot in lot_ids for c in cases[lot]]
+        snapshots.append({
+            "series_id": selected_id, "total_batteries": len(originals),
+            "published_valid": sum(statuses[b] == "published" for b in originals),
+            "holds_open": sum(statuses[b] == "held" for b in originals),
+            "stuck_batteries": sum(statuses[b] == "pending" and bool(work[b]) and
+                                   minutes_between(work[b], now) > 15 for b in originals),
+            "oldest_hold_minutes": max((h["age_minutes"] for h in holds), default=0),
             "outbox_pending": len(outbox), "oldest_outbox_minutes": oldest_outbox,
             "coverage_pct": measured["coverage"]["coverage_pct"],
             "verified_footprint_batteries": measured["verified_footprint"]["verified"],
             "supplier_completeness_pct": measured["supplier_completeness"]["complete_pct"],
             "second_life_count": measured["second_life"]["repurposed"],
             "second_life_value_eur_illustrative": measured["second_life"]["value_eur_illustrative"],
-            "cases_open": view["cases_open"], "oldest_case_minutes": view["oldest_case_minutes"],
-            "holds": view["holds"], "plants": measured["plants"]}
+            "cases_open": len(open_cases),
+            "oldest_case_minutes": max((minutes_between(c["reopened_utc"] or c["opened_utc"], now)
+                                       for c in open_cases), default=0),
+            "holds": holds, "plants": measured["plants"]})
+    return snapshots
+
+
+def series_snapshot(service, series_id=None):
+    return next(iter(series_snapshots(service, series_id)), None)
 
 
 # ---- public passport (/p/{id}) ---------------------------------------------------------------------
@@ -751,9 +848,11 @@ LINK_TEXT = {"successor": "Second-life successor passport", "predecessor": "Pred
 
 def viewer_passports(service, scope=None):
     """Sidebar for passport viewers, including successors in the selected scope."""
-    with service.store.read() as tx:
-        states = sorted((s for s in tx.select("PassportState")
-                         if scope is None or scope.includes(s["battery_id"])), key=lambda s: s["battery_id"])
+    if scope is None:
+        with service.store.read() as tx:
+            states = tx.select("PassportState")
+    else:
+        states = scope.states
     rows = []
     for state in states:
         status = battery_status(state)
@@ -802,6 +901,14 @@ def comparison(claim, transport, correction):
     return rows
 
 
+def impacted_batteries(rows, can_trail=True):
+    """[(battery_id, state)] -> table rows for a hold or case, batteries on hold first. The decision trail is staff
+    only, so other readers get no trail link."""
+    result = [{"battery_id": battery_id, "status": battery_status(state), "public_url": f"/p/{battery_id}",
+               "trail_url": f"/trail/{battery_id}" if can_trail else None} for battery_id, state in rows]
+    return sorted(result, key=lambda b: (b["status"]["code"] != "held", b["battery_id"]))
+
+
 def hold_view(service, review_id, can_resolve, scope=None):
     with service.store.read() as tx:
         review = tx.get("Reviews", review_id)
@@ -809,8 +916,8 @@ def hold_view(service, review_id, can_resolve, scope=None):
             return None
         lot = review["lot_id"]
         rows = sorted(tx.select("Evidence", lot_id=lot), key=lambda r: (r["uploaded_utc"], r["evidence_id"]))
-        states = [s for s in tx.select("PassportState") if lot in domain.split_ids(s["lot_ids"])
-                  and (scope is None or scope.includes(s["battery_id"]))]
+        candidates = tx.select("PassportState") if scope is None else scope.states
+        states = [s for s in candidates if lot in domain.split_ids(s["lot_ids"])]
     now = now_of(service)
     opening = set(domain.split_ids(review["opening_evidence"]))
     resolution = set(domain.split_ids(review["resolution_evidence"]))
@@ -822,7 +929,7 @@ def hold_view(service, review_id, can_resolve, scope=None):
     origin = review["reason_origin"] or ("ai" if agent_opened else "person")
     view = {
         "review_id": review_id, "lot_id": lot, "open": review["status"] == "open", "row_version": review["row_version"],
-        "batteries": [{"battery_id": s["battery_id"], "status": battery_status(s)} for s in states],
+        "batteries": impacted_batteries((s["battery_id"], s) for s in states),
         "opened_by": opened_by_text(review["opened_by"]), "opened_when": when(review["opened_utc"]),
         "age": age_text(minutes_between(review["opened_utc"], review["resolved_utc"] or now)),
         "reason": review["reason"], "reason_ai": origin == "ai", "provenance_id": review["provenance_id"] or "",
@@ -856,8 +963,8 @@ def hold_view(service, review_id, can_resolve, scope=None):
 def lot_view(service, lot_id, can_read, scope=None):
     with service.store.read() as tx:
         rows = sorted(tx.select("Evidence", lot_id=lot_id), key=lambda r: (r["uploaded_utc"], r["evidence_id"]))
-        states = [s for s in tx.select("PassportState") if lot_id in domain.split_ids(s["lot_ids"])
-                  and (scope is None or scope.includes(s["battery_id"]))]
+        candidates = tx.select("PassportState") if scope is None else scope.states
+        states = [s for s in candidates if lot_id in domain.split_ids(s["lot_ids"])]
         reviews = sorted(tx.select("Reviews", lot_id=lot_id), key=lambda r: r["opened_utc"], reverse=True)
         cases = sorted(tx.select("ComplianceCases", lot_id=lot_id), key=lambda c: c["opened_utc"], reverse=True)
         facts = sorted(tx.select("AgentFacts", kind="supplier", subject=lot_id), key=lambda f: f["recorded_utc"])
@@ -892,9 +999,9 @@ CASE_OPENED = {"agent_escalation": "Supplier agent escalation", "compliance_user
 def case_rows(service, scope=None):
     now = now_of(service)
     rows = []
-    for case in reversed(service.list_cases()):
-        if scope is not None and not scope.includes(case["lot_id"], "lots"):
-            continue
+    with service.store.read() as tx:
+        records = tx.select("ComplianceCases", **({} if scope is None or scope.all else {"lot_id": scope.lots}))
+    for case in reversed(sorted(records, key=lambda c: c["opened_utc"])):
         text, tone = CASE_STATES.get(case["status"], (case["status"], "info"))
         rows.append({"case_id": case["case_id"], "lot_id": case["lot_id"], "url": f"/cases/{case['case_id']}",
                      "state": text, "tone": tone, "open": case["status"] == "open",
@@ -904,7 +1011,7 @@ def case_rows(service, scope=None):
     return rows
 
 
-def case_view(service, case_id, can_decide, scope=None):
+def case_view(service, case_id, can_decide, scope=None, can_trail=False):
     detail = service.case_detail(case_id)
     if detail is None:
         return None
@@ -931,8 +1038,8 @@ def case_view(service, case_id, can_decide, scope=None):
                                                                                   case["reason_code"]),
         "reopen_count": case["reopen_count"], "reopened_when": when(case["reopened_utc"]),
         "owner": case["action_owner"] or "", "due_date": case["due_date"] or "",
-        "batteries": [{"battery_id": b["battery_id"], "status": battery_status(_state_like(b))}
-                      for b in detail["batteries"] if scope is None or scope.includes(b["battery_id"])],
+        "batteries": impacted_batteries(((b["battery_id"], _state_like(b)) for b in detail["batteries"]
+                                         if scope is None or scope.includes(b["battery_id"])), can_trail),
         "proposal": {"action": (proposal.get("action") or "").replace("_", " "),
                      "reason": proposal.get("reason") or "", "task_id": proposal["task_id"],
                      "reason_ai": (proposal.get("reason_provenance") or {"ai_generated": True})["ai_generated"],
@@ -959,9 +1066,10 @@ SECOND_LIFE_STATES = {"pending": ("Awaiting a Reviewer", "warn"), "approved": ("
 
 def second_life_rows(service, scope=None):
     rows = []
-    for r in reversed(service.list_second_life()):
-        if scope is not None and not scope.includes(r["battery_id"]):
-            continue
+    with service.store.read() as tx:
+        records = tx.select("SecondLifeRequests", **({} if scope is None or scope.all else
+                                                    {"battery_id": scope.batteries}))
+    for r in reversed(sorted(records, key=lambda r: r["requested_utc"])):
         text, tone = SECOND_LIFE_STATES.get(r["status"], (r["status"], "info"))
         rows.append({"request_id": r["request_id"], "url": f"/second-life/{r['request_id']}",
                      "battery_id": r["battery_id"], "successor_id": r["successor_id"],
@@ -999,19 +1107,21 @@ def trail_steps(service, battery_id, prices):
             return None, None
         lots = domain.split_ids(state["lot_ids"])
         subjects = set(lots) | {battery_id}
-        tasks = [t for t in tx.select("AgentTasks") if t["subject"] in subjects]
-        results = {t["task_id"]: tx.get("AgentResults", t["task_id"]) for t in tasks}
-        reviews = [r for lot in lots for r in tx.select("Reviews", lot_id=lot)]
+        tasks = tx.select("AgentTasks", subject=subjects,
+                          columns=("task_id", "role", "subject", "context_json", "actor", "created_utc"))
+        results = {r["task_id"]: r for r in tx.select("AgentResults", task_id={t["task_id"] for t in tasks})}
+        reviews = tx.select("Reviews", lot_id=lots, order_by=("lot_id",))
         versions = tx.select("PassportVersions", battery_id=battery_id)
-        evidence_rows = {r["evidence_id"]: r for lot in lots for r in tx.select("Evidence", lot_id=lot)}
+        evidence_rows = {r["evidence_id"]: r for r in tx.select("Evidence", lot_id=lots)}
         evidence = {key: r["file_name"] for key, r in evidence_rows.items()}
-        messages = [m for subject in sorted(subjects) for m in tx.select("ConnectorMessages", subject=subject)]
-        agreements = {key: tx.get("ConnectorAgreements", key)
-                      for key in {m["agreement_id"] for m in messages if m["agreement_id"]}}
-        cases = [c for lot in lots for c in tx.select("ComplianceCases", lot_id=lot)]
+        messages = tx.select("ConnectorMessages", subject=subjects, order_by=("subject",))
+        agreements = {r["agreement_id"]: r for r in tx.select(
+            "ConnectorAgreements", agreement_id={m["agreement_id"] for m in messages if m["agreement_id"]})}
+        cases = tx.select("ComplianceCases", lot_id=lots, order_by=("lot_id",))
         case_ids = {c["case_id"] for c in cases}
-        decisions = [d for c in cases for d in tx.select("ComplianceDecisions", case_id=c["case_id"])]
-        reopens = [a for a in tx.select("AuditEvents", action="compliance_case_reopened") if a["subject"] in case_ids]
+        decisions_by_case = group_rows(tx.select("ComplianceDecisions", case_id=case_ids), "case_id")
+        decisions = [d for c in cases for d in decisions_by_case[c["case_id"]]]
+        reopens = tx.select("AuditEvents", action="compliance_case_reopened", subject=case_ids)
         life_events = tx.select("LifecycleEvents", battery_id=battery_id)
         requests = tx.select("SecondLifeRequests", battery_id=battery_id)
         package = tx.get("Packages", state["build_id"]) if state["build_id"] else None
@@ -1056,7 +1166,7 @@ def trail_steps(service, battery_id, prices):
         steps.append(connector_step(message, agreements.get(message["agreement_id"]),
                                     evidence_rows.get(message["evidence_id"]), is_lot=message["subject"] in lots))
     for task in tasks:
-        record = run_record(task, results[task["task_id"]], prices)
+        record = run_record(task, results.get(task["task_id"]), prices)
         record.update(kind="agent", actor=f"{record['role_title']} agent")
         context = json.loads(task["context_json"])
         record["subject_label"] = "Supplier lot" if task["role"] == "supplier" else "Battery"
@@ -1067,6 +1177,15 @@ def trail_steps(service, battery_id, prices):
         pinned = context.get("state") or {}
         record["inputs"] = [(label, pinned[key]) for label, key in
                             (("Package", "build_id"), ("Input hash", "input_hash")) if pinned.get(key)]
+        if record["decision_model"]:
+            check = (f"{record['decision_model']} selected {record['decision_action']} "
+                     f"({record['decision_probability']:.0%}; threshold {record['decision_threshold']:.0%})")
+            if record["decision_agreement"] is True:
+                check += "; language model agreed"
+            elif record["decision_agreement"] is False:
+                check += (f"; language model proposed {record['language_model_action']}, "
+                          "so the final action was deferred")
+            record["inputs"].append(("Decision check", check))
         event = context.get("event") or {}
         record["inputs"] += [(label, event[key]) for label, key in
                              (("Partner event", "event_id"), ("Event type", "event_type"), ("Sender", "issuer"))
@@ -1352,9 +1471,9 @@ def scope_subjects(tx, scope):
         ("SecondLifeRequests", "request_id", "battery_id", "batteries"),
         ("LifecycleEvents", "message_id", "battery_id", "batteries"),
     ):
-        subjects.update(r[field] for r in tx.select(table) if scope.includes(r[parent], group))
+        subjects.update(r[field] for r in tx.select(table, columns=(field,), **{parent: getattr(scope, group)}))
     for table, field in (("AgentTasks", "task_id"), ("ConnectorMessages", "message_id")):
-        subjects.update(r[field] for r in tx.select(table) if r["subject"] in subjects)
+        subjects.update(r[field] for r in tx.select(table, columns=(field,), subject=subjects))
     return subjects
 
 
@@ -1362,14 +1481,26 @@ def console_view(service, worker, *, staff=False, reviewer=False, operator=False
     """The operations controls behind the executive screens. Anonymous visitors get the public list only;
     reviews, evidence and the audit log need a staff role, the snapshot queue the Operator role."""
     scoped = scope is not None and not scope.all
-    board = service.board(scope.batteries if scoped else None)
     with service.store.read() as tx:
-        subjects = scope_subjects(tx, scope) if scoped else None
-        audit = [r for r in tx.select("AuditEvents") if subjects is None or r["subject"] in subjects][-15:]
+        listing, board = PassportReads(tx, scope.batteries if scoped else None,
+                                       scope.states if scope else None).listing()
+        subjects = {"subject": scope_subjects(tx, scope)} if scoped and (staff or operator) else {}
+        lots = {"lot_id": scope.lots} if scoped else {}
+        audit = tx.select("AuditEvents", **subjects, limit=15, descending=True,
+                          columns=("event_id", "event_utc", "actor", "action", "subject")) if staff else []
+        reviews = tx.select("Reviews", **lots) if staff else []
+        evidence = tx.select("Evidence", **lots, columns=("evidence_id", "lot_id", "kind", "file_name", "sha256",
+                                                          "uploaded_by", "uploaded_utc")) if staff else []
+        if operator:
+            outbox = tx.select("Outbox", **subjects, status=("pending", "processing", "failed"),
+                               columns=OUTBOX_SUMMARY)
+            outbox += tx.select("Outbox", **subjects, status="done", limit=25, descending=True,
+                                columns=OUTBOX_SUMMARY)
+            outbox.sort(key=lambda r: r["outbox_id"])
+        else:
+            outbox = []
     passports = []
-    for p in service.list_passports():
-        if scoped and not scope.includes(p["battery_id"]):
-            continue
+    for p in listing:
         issued = p["passport_status"] == "committed"
         passports.append({
             "battery_id": p["battery_id"], "model_id": p["model_id"], "url": f"/p/{p['battery_id']}",
@@ -1384,9 +1515,7 @@ def console_view(service, worker, *, staff=False, reviewer=False, operator=False
             "outbox": [], "worker": None, "evidence_kinds": sorted(EVIDENCE_KINDS),
             "lot_ids": sorted(scope.lots) if scope is not None else []}
     if staff:
-        for r in service.list_reviews():
-            if scoped and not scope.includes(r["lot_id"], "lots"):
-                continue
+        for r in reviews:
             text, tone = REVIEW_STATES.get(r["status"], (str(r["status"]).capitalize(), "info"))
             view["reviews"].append({
                 "review_id": r["review_id"], "url": f"/holds/{r['review_id']}", "lot_id": r["lot_id"],
@@ -1401,10 +1530,10 @@ def console_view(service, worker, *, staff=False, reviewer=False, operator=False
                              "file_name": e["file_name"], "sha256": e["sha256"] or "",
                              "uploaded_by": person(e.get("uploaded_by")),
                              "uploaded_when": moment(e.get("uploaded_utc"))}
-                            for e in service.list_evidence() if not scoped or scope.includes(e["lot_id"], "lots")]
+                            for e in evidence]
         view["audit"] = [{"event_id": a.get("event_id"), "when": moment(a.get("event_utc")),
                           "actor": person(a.get("actor")), "action": str(a.get("action") or "").replace("_", " "),
-                          "subject": a.get("subject")} for a in reversed(audit)]
+                          "subject": a.get("subject")} for a in audit]
     if operator:
         status = worker.status() if worker else {"running": False, "paused": False, "last_error": None}
         view["worker"] = {
@@ -1412,9 +1541,7 @@ def console_view(service, worker, *, staff=False, reviewer=False, operator=False
                       {"text": "Running", "tone": "good"} if status["running"] else
                       {"text": "Not started", "tone": "info"}),
             "last_error": None if scoped else status["last_error"]}
-        for o in service.outbox():
-            if subjects is not None and o["subject"] not in subjects:
-                continue
+        for o in outbox:
             text, tone = OUTBOX_STATES.get(o["status"], (str(o["status"]).capitalize(), "info"))
             view["outbox"].append({"outbox_id": o["outbox_id"], "subject": o["subject"],
                                    "status": {"text": text, "tone": tone}, "attempts": o["attempts"],
@@ -1435,13 +1562,21 @@ def connector_view(connector, limit=25, scope=None):
     """The mock connector's party registry and latest messages (public keys shortened; no payloads)."""
     scoped = scope is not None and not scope.all
     with connector.service.store.read() as tx:
-        messages = sorted((m for m in tx.select("ConnectorMessages")
-                           if not scoped or m["subject"] in scope.batteries | scope.lots),
-                          key=lambda m: (m["received_utc"], m["receipt_id"]))
-        party_ids = {m["sender"] for m in messages}
+        filters = {"subject": scope.batteries | scope.lots} if scoped else {}
+        messages = tx.select("ConnectorMessages", **filters, limit=limit, descending=True,
+                             order_by=("received_utc",), columns=("receipt_id", "message_id", "sender",
+                                                                  "message_type", "subject", "result",
+                                                                  "reason_code", "received_utc"))
+        quarantine = tx.select("LifecycleEvents", result="quarantined", limit=limit, descending=True,
+                               **({"battery_id": scope.batteries} if scoped else {}),
+                               columns=("message_id", "battery_id", "event_type", "issuer", "state_before",
+                                        "reason_code", "recorded_utc"))
+        party_ids = set()
         if scoped:
-            party_ids.update(r["supplier_id"] for r in tx.select("PackageLots") if r["build_id"] in scope.builds)
-            party_ids.update(r["holder_id"] for r in tx.select("PassportState") if r["battery_id"] in scope.batteries)
+            party_ids.update(m["sender"] for m in tx.select("ConnectorMessages", **filters, columns=("sender",)))
+            party_ids.update(r["supplier_id"] for r in tx.select("PackageLots", build_id=scope.builds,
+                                                                columns=("supplier_id",)))
+            party_ids.update(r["holder_id"] for r in scope.states)
     parties = [p for p in connector.parties() if not scoped or p["party_id"] in party_ids]
     parties_rows = [{"party_id": p["party_id"], "name": p["name"], "role": p["role"].replace("_", " "),
                      "key_id": p["key_id"], "key": (p["public_key"] or "")[:12],
@@ -1451,18 +1586,16 @@ def connector_view(connector, limit=25, scope=None):
                                 else {"text": "Active", "tone": "good"})}
                     for p in parties]
     message_rows = []
-    for m in reversed(messages[-limit:]):
+    for m in messages:
         text, tone = CONNECTOR_RESULTS.get(m["result"], (str(m["result"]), "info"))
         message_rows.append({"receipt_id": m["receipt_id"], "message_id": m["message_id"] or "-",
                          "sender": m["sender"] or "-", "type": (m["message_type"] or "-").replace("_", " "),
                          "subject": m["subject"] or "-", "status": {"text": text, "tone": tone},
                          "reason_code": m["reason_code"], "when": moment(m["received_utc"])})
-    quarantined = [e for e in connector.service.quarantined_events()
-                   if not scoped or scope.includes(e["battery_id"])]
     quarantined = [{"event_id": e["message_id"], "battery_id": e["battery_id"],
                     "event_type": e["event_type"].replace("_", " "), "issuer": e["issuer"],
                     "state": (e["state_before"] or "-").replace("_", " "), "reason_code": e["reason_code"],
                     "when": moment(e["recorded_utc"])}
-                   for e in reversed(quarantined[-limit:])]
+                   for e in quarantine]
     return {"quarantined": quarantined, "label": "mock", "parties": parties_rows, "messages": message_rows,
             "agreements": sum(1 for a in connector.agreements() if not scoped or a["sender"] in party_ids)}

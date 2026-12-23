@@ -3,6 +3,7 @@
 import json
 import unittest
 
+import helpers  # noqa: F401 - adds the app to sys.path
 from passport import access, telemetry
 from passport.auth import (ADMIN, AUTHORITY, COMPLIANCE, CONNECTOR, OEM, OPERATOR, RECYCLER, REVIEWER,
                            Principal)

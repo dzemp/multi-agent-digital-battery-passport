@@ -1,7 +1,10 @@
-"""Stage A, run on the operator's laptop: check, deploy the Azure resources, prepare the developer VM, connect.
+"""Stage A, run on the operator's laptop or the developer VM: check, deploy the Azure resources, \
+prepare the VM, connect.
 
 A0 preflight -> A1 infrastructure (infra/main.bicep) -> A2 developer VM tools and checkout -> A3 access.
 Finished phases are skipped while their inputs are unchanged; --from repeats a phase and every later one.
+On the developer VM itself (an existing environment), A2 is skipped and RDP access is only reset to client_ip
+when that is the address of the current Remote Desktop session.
 """
 
 import base64
@@ -13,7 +16,7 @@ from pathlib import Path
 
 from . import MvpError, devbox, fabric, preflight
 from .az import AzError
-from .config import INFRA, VM_ADMIN, VM_CHECKOUT
+from .config import INFRA, ROOT, VM_ADMIN, VM_CHECKOUT
 from .progress import stage
 from .state import files_fingerprint, fingerprint
 
@@ -209,8 +212,12 @@ def parse_marker(text):
     return {"tools": tools, "clone": clone, "venv": venv}
 
 
-def _developer_vm(config, az, state, out):
+def _developer_vm(config, az, state, out, on_vm=False):
     """A2. Install the tools, clone this folder and copy the configuration onto the VM through Run Command."""
+    if on_vm:
+        out("A2 developer VM: skipped. The bootstrap runs on the developer VM itself and uses this checkout and its "
+            "config/mvp.toml directly.")
+        return {}, None
     devbox.ensure_running(az, config)
     repository = config.repository()
     settings = config.to_toml(repository)
@@ -244,7 +251,7 @@ def _checkout_folder(repository):
     return VM_CHECKOUT + ("\\" + repository.subfolder.replace("/", "\\") if repository.subfolder else "")
 
 
-def _access(config, az, state, outputs, setup, repository, identity, password, out):
+def _access(config, az, state, outputs, setup, repository, identity, password, out, on_vm=False):
     """A3. Always runs: make sure the VM is on and RDP is open from client_ip, then print the next steps."""
     devbox.ensure_running(az, config)
     if config.vm_access == "source-ip":
@@ -256,6 +263,9 @@ def _access(config, az, state, outputs, setup, repository, identity, password, o
     else:
         devbox.access(az, config, config.client_ip, out=out)
     state.record("A3", fingerprint(config.identity), {})
+    if on_vm:
+        out("\n".join(_next_steps_on_vm(config)))
+        return
 
     folder = _checkout_folder(repository)
     lines = ["", "Stage A complete. Connect to the developer VM with Remote Desktop:",
@@ -283,7 +293,41 @@ def _access(config, az, state, outputs, setup, repository, identity, password, o
     out("\n".join(lines))
 
 
+def _next_steps_on_vm(config):
+    lines = ["", f"Stage A complete on the developer VM {config.names.vm}. If this Remote Desktop session drops, "
+                 "reconnect after a minute.", "", "Then, in PowerShell in this folder:", f"  cd {ROOT}"]
+    if not (ROOT / ".venv" / "Scripts" / "python.exe").exists():
+        lines.append(r"  python -m venv .venv; .\.venv\Scripts\python -m pip install -r requirements.txt")
+    lines += [r"  .\.venv\Scripts\python -m dbp_mvp deploy",
+              "", f"The VM shuts down at {config.vm_auto_shutdown} ({config.time_zone}). To stop it earlier, run "
+              "'python -m dbp_mvp vm stop' on another machine or stop it in the Azure portal."]
+    return lines
+
+
+def check_vm_session(config, out, strict=True):
+    """On the developer VM, refuse to reset RDP access to an address other than the current session's."""
+    clients = devbox.rdp_clients()
+    if not clients:
+        out(f"warning: this is the developer VM {config.names.vm}, but no Remote Desktop connection could be read. "
+            f"The bootstrap resets RDP access to client_ip ({config.client_ip}); make sure that is the public "
+            "address you connect from.")
+        return
+    if config.client_ip in clients:
+        return
+    connected = ", ".join(sorted(clients))
+    message = (f"This is the developer VM {config.names.vm}, and you are connected over Remote Desktop from "
+               f"{connected}, but client_ip in config/mvp.toml is {config.client_ip}. The bootstrap resets RDP "
+               "access to client_ip, so you could not reconnect once this session ends. Set client_ip to the "
+               "address you connect from and rerun.")
+    if strict:
+        raise MvpError(message)
+    out("warning: " + message)
+
+
 def run(config, az, state, start=None, what_if=False, yes=False, confirm=input, out=print):
+    on_vm = devbox.running_on(config)
+    if on_vm:
+        check_vm_session(config, out, strict=not what_if)
     if what_if:
         _what_if(config, az, preflight.run(config, az, out), out)
         return
@@ -302,5 +346,5 @@ def run(config, az, state, start=None, what_if=False, yes=False, confirm=input, 
     identity = state.outputs("A0")
 
     outputs, password = _infrastructure(config, az, state, identity, yes, confirm, out)
-    setup, repository = _developer_vm(config, az, state, out)
-    _access(config, az, state, outputs, setup, repository, identity, password, out)
+    setup, repository = _developer_vm(config, az, state, out, on_vm)
+    _access(config, az, state, outputs, setup, repository, identity, password, out, on_vm)

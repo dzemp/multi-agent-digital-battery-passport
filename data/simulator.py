@@ -1,9 +1,10 @@
 """Synthetic supply chain for one series: party deliveries for the Fabric ingest lakehouse, the equivalent local
 package, the signed partner messages with the party registry, and the evidence documents a Reviewer uploads.
 
-Added batteries vary: about a fifth of them carry a seeded data issue (see ISSUES), drawn from the series name and
-size, so the same series always gets the same issues. Everything is fictional and deterministic apart from the build
-sequence, the completion time and the runtime signing keys. Factors are illustrative, not official.
+Added batteries vary: each series draws a data-quality profile, and each added battery carries a seeded data issue
+(see ISSUES) at that profile's rate, so the number and mix of issues differ between series. The draws use the series
+name and size, so the same series always gets the same issues. Everything is fictional and deterministic apart from
+the build sequence, the completion time and the runtime signing keys. Factors are illustrative, not official.
 Usage: python -m data.simulator [--batteries N] [--tag T] [--new-build] [--output DIR]
 """
 
@@ -93,7 +94,36 @@ ISSUES = {
 BLOCKED_KINDS = ("overdrawn_lot", "unmetered_batch")
 RELEASED_KINDS = ("mismatch_corrected", "adverse_audited")
 OPEN_KINDS = ("mismatch_open", "adverse_open")
-ISSUE_SHARE, OVERDRAWN_SHARE = 0.2, 0.5
+OVERDRAWN_SHARE = 0.5
+# Each series draws a data-quality profile, then each added battery carries an issue with the profile's rate, so the
+# issue count is long-tailed: most series have a few issues, some none, a few many. Profile: (weight, issue rate).
+QUALITY_PROFILES = {"clean": (25, 0.03), "typical": (40, 0.12), "strained": (25, 0.3), "troubled": (10, 0.55)}
+# How often each kind occurs relative to the others: paperwork mismatches and metering gaps are common, adverse
+# reports rarer.
+ISSUE_WEIGHTS = {"mismatch_corrected": 28, "mismatch_open": 14, "unmetered_batch": 20, "overdrawn_lot": 10,
+                 "adverse_audited": 10, "adverse_answered": 10, "adverse_open": 8}
+# Allegation topics an adverse report about an issue lot can raise (one or two per report), with the audit finding
+# that answers each; the story's LOT-CO-B report keeps its fixed text.
+ALLEGATIONS = {
+    "child_labour": ("Interviewees describe minors carrying ore at the mine's artisanal pits during school terms.",
+                     "not_observed", "No minors were found on site; age checks at the gate were incomplete.",
+                     "Introduce documented age verification at every pit entrance."),
+    "forced_labour": ("Workers report withheld identity papers and wage deductions to repay recruitment fees.",
+                      "partly_confirmed", "Recruitment fees were charged by a labour agent; papers were returned.",
+                      "Reimburse recruitment fees and end the labour agent's contract."),
+    "unsafe_working_conditions": ("Unsupported pit walls and no protective equipment were reported in two shafts.",
+                                  "partly_confirmed", "One shaft lacked wall supports; equipment was issued.",
+                                  "Install wall supports in the remaining shaft and re-inspect."),
+    "environmental_harm": ("Tailings are reported to overflow into a river used for drinking water downstream.",
+                           "confirmed", "The tailings dam overflowed after heavy rain; no barrier was in place.",
+                           "Raise the tailings dam wall and monitor river water monthly."),
+    "unverified_smelter": ("The smelter named in the chain of custody does not appear on any assurance list.",
+                           "not_observed", "The smelter holds a current assurance certificate under another name.",
+                           "Update the chain-of-custody records with the smelter's registered name."),
+    "conflict_affected_area": ("The trading route is said to pass checkpoints controlled by an armed group.",
+                               "partly_confirmed", "One route crossed an unofficial checkpoint; it is now avoided.",
+                               "Document the alternative route and audit it quarterly."),
+}
 # A new batch per plant that has no energy record, for unmetered_batch batteries.
 UNMETERED_BATCHES = {"PLANT-SE": "BATCH-SE-03", "PLANT-DE": "BATCH-DE-03", "PLANT-PL": "BATCH-PL-03"}
 # Issue lot -> (transport record, shipped, delivered); it is delivered to the plant of its first battery.
@@ -131,23 +161,38 @@ def battery_numbers(batteries):
     return list(STORY) + [f"{101 + index:03d}" for index in range(batteries)]
 
 
-def issue_plan(batteries=0, tag=None):
-    """{number: issue kind} for the added batteries that carry a seeded data issue: about ISSUE_SHARE of them, and
-    every kind at least once from len(ISSUES) + 1 added batteries. The draw is seeded with the series name and size,
-    so a series always gets the same issues; the five story batteries never change."""
+def _rng(batteries, tag, *parts):
+    return random.Random(":".join([series_name(tag), str(batteries), *parts]))
+
+
+def quality_profile(batteries=0, tag=None):
+    """The series' data-quality profile (see QUALITY_PROFILES), drawn from the series name and size."""
     check_options(batteries, tag)
-    rng = random.Random(f"{series_name(tag)}:{batteries}")
-    kinds = list(ISSUES)
-    count = round(ISSUE_SHARE * batteries)
-    if batteries > len(kinds):
-        count = max(count, len(kinds))
-    chosen = rng.sample(battery_numbers(batteries)[len(STORY):], count)
-    if count >= len(kinds):
-        drawn = kinds + [rng.choice(kinds) for _ in range(count - len(kinds))]
-        rng.shuffle(drawn)
-    else:
-        drawn = rng.sample(kinds, count)
-    return dict(sorted(zip(chosen, drawn, strict=True)))
+    names = list(QUALITY_PROFILES)
+    return _rng(batteries, tag, "profile").choices(names, [QUALITY_PROFILES[n][0] for n in names])[0]
+
+
+def issue_plan(batteries=0, tag=None):
+    """{number: issue kind} for the added batteries that carry a seeded data issue. Each added battery carries an
+    issue with its series profile's rate, and the kind follows ISSUE_WEIGHTS, so both the number and the mix of
+    issues vary between series. The draw is seeded with the series name and size, so a series always gets the same
+    issues; the five story batteries never change."""
+    rate = QUALITY_PROFILES[quality_profile(batteries, tag)][1]
+    rng = _rng(batteries, tag)
+    kinds = list(ISSUE_WEIGHTS)
+    weights = [ISSUE_WEIGHTS[kind] for kind in kinds]
+    plan = {}
+    for number in battery_numbers(batteries)[len(STORY):]:
+        hit, kind = rng.random() < rate, rng.choices(kinds, weights)[0]
+        if hit:
+            plan[number] = kind
+    return plan
+
+
+def allegation_topics(lot, batteries=0, tag=None):
+    """The one or two allegation topics of an issue lot's adverse report, drawn per series and lot."""
+    rng = _rng(batteries, tag, lot)
+    return sorted(rng.sample(list(ALLEGATIONS), rng.choice((1, 1, 2))))
 
 
 def issue_lots(batteries=0, tag=None):
@@ -438,9 +483,10 @@ def evidence_documents(tag=None, batteries=0):
                 documents[f"{name}-supplier-claim-v2.json"] = corrected(lot)
             documents[f"{name}-transport-record.json"] = record(*rows[lot])
         elif kind.startswith("adverse_"):
-            documents[f"{name}-adverse-report.json"] = adverse_report(tag, lot, site)
+            topics = allegation_topics(lot, batteries, tag)
+            documents[f"{name}-adverse-report.json"] = adverse_report(tag, lot, site, topics)
             if kind != "adverse_open":
-                documents[f"{name}-audit-report.json"] = audit_report(tag, lot, site)
+                documents[f"{name}-audit-report.json"] = audit_report(tag, lot, site, topics)
     return documents
 
 
@@ -448,8 +494,20 @@ def _report_id(prefix, site, tag):
     return suffixed(f"{prefix}-{site.upper().replace(' ', '-')}-2026-01", tag)
 
 
-def audit_report(tag=None, lot="LOT-CO-B", site="Mine Ridge"):
+def audit_report(tag=None, lot="LOT-CO-B", site="Mine Ridge", topics=None):
     """A synthetic third-party site audit that answers the adverse report with findings and an action plan."""
+    if topics is None:
+        findings = [
+            {"topic": "child_labour", "result": "not_observed",
+             "summary": "No minors were found on site during the audit; age checks at the gate were incomplete."},
+            {"topic": "unsafe_working_conditions", "result": "partly_confirmed",
+             "summary": "One shaft lacked wall supports; protective equipment was issued during the audit."}]
+        actions = [
+            {"action": "Introduce documented age verification at every pit entrance.", "due_date": "2027-01-31"},
+            {"action": "Install wall supports in the remaining shaft and re-inspect.", "due_date": "2027-01-31"}]
+    else:
+        findings = [{"topic": t, "result": ALLEGATIONS[t][1], "summary": ALLEGATIONS[t][2]} for t in topics]
+        actions = [{"action": ALLEGATIONS[t][3], "due_date": "2027-01-31"} for t in topics]
     return {
         "document_type": "site_audit_report", "data_label": LABEL,
         "audit_id": _report_id("AUD", site, tag),
@@ -457,32 +515,31 @@ def audit_report(tag=None, lot="LOT-CO-B", site="Mine Ridge"):
         "issued_utc": "2026-10-27T09:00:00Z", "subject_site": site, "material": "cobalt",
         "related_supplier_id": "SUP-PROSEWARE", "related_lot_ids": [suffixed(lot, tag)],
         "responds_to": _report_id("ADV", site, tag),
-        "findings": [
-            {"topic": "child_labour", "result": "not_observed",
-             "summary": "No minors were found on site during the audit; age checks at the gate were incomplete."},
-            {"topic": "unsafe_working_conditions", "result": "partly_confirmed",
-             "summary": "One shaft lacked wall supports; protective equipment was issued during the audit."}],
-        "corrective_actions": [
-            {"action": "Introduce documented age verification at every pit entrance.", "due_date": "2027-01-31"},
-            {"action": "Install wall supports in the remaining shaft and re-inspect.", "due_date": "2027-01-31"}],
+        "findings": findings,
+        "corrective_actions": actions,
         "conclusion": "Supply may continue under the corrective action plan; re-audit within six months.",
         "note": "Illustrative audit for a synthetic scenario; it names no real place, company or person.",
     }
 
 
-def adverse_report(tag=None, lot="LOT-CO-B", site="Mine Ridge"):
-    """A synthetic NGO-style report about the fictional mine that supplied a cobalt lot (LOT-CO-B in the story)."""
+def adverse_report(tag=None, lot="LOT-CO-B", site="Mine Ridge", topics=None):
+    """A synthetic NGO-style report about the fictional mine that supplied a cobalt lot (LOT-CO-B in the story);
+    an issue lot's report raises its drawn allegation topics."""
+    if topics is None:
+        allegations = [
+            {"topic": "child_labour", "summary": "Interviewees describe minors carrying ore at the mine's artisanal "
+                                                 "pits during school terms."},
+            {"topic": "unsafe_working_conditions", "summary": "Unsupported pit walls and no protective equipment "
+                                                              "were reported in two shafts."}]
+    else:
+        allegations = [{"topic": t, "summary": ALLEGATIONS[t][0]} for t in topics]
     return {
         "document_type": "adverse_media_report", "data_label": LABEL,
         "report_id": _report_id("ADV", site, tag),
         "publisher": "Fourth Coffee Supply Watch (fictional NGO)", "published_utc": "2026-10-15T07:00:00Z",
         "subject_site": site, "subject_region": "Africa", "material": "cobalt",
         "related_supplier_id": "SUP-PROSEWARE", "related_lot_ids": [suffixed(lot, tag)],
-        "allegations": [
-            {"topic": "child_labour", "summary": "Interviewees describe minors carrying ore at the mine's artisanal "
-                                                 "pits during school terms."},
-            {"topic": "unsafe_working_conditions", "summary": "Unsupported pit walls and no protective equipment "
-                                                              "were reported in two shafts."}],
+        "allegations": allegations,
         "evidence_basis": "Field interviews and photographs (not attached); not independently verified.",
         "requested_action": "Buyers should ask the supplier for its due-diligence findings for the site.",
         "note": "Fictional report for a synthetic scenario; it names no real place, company or person.",
@@ -596,9 +653,10 @@ def estimate_lines(batteries=0, tag=None):
     lines.append("  per act: " + ", ".join(f"{act} {calls}" for act, calls in acts.items())
                  + f"; total {sum(calls for _, _, calls in rows)}")
     kinds = Counter(issue_plan(batteries, tag).values())
-    if kinds:
-        lines.append(f"Seeded data issues in {sum(kinds.values())} of {batteries} added batteries: "
-                     + ", ".join(f"{kind} {kinds[kind]}" for kind in ISSUES if kinds[kind]))
+    if batteries:
+        lines.append(f"Data-quality profile {quality_profile(batteries, tag)}: seeded data issues in "
+                     f"{sum(kinds.values())} of {batteries} added batteries"
+                     + (": " + ", ".join(f"{kind} {kinds[kind]}" for kind in ISSUES if kinds[kind]) if kinds else ""))
     return lines
 
 
@@ -666,7 +724,7 @@ def prepare(batteries=0, tag=None, output=OUTPUT, now=time.time, new_build=False
              "manifest_sha256": digest(package["manifest.json"]),
              "input_hashes": {row["battery_id"]: row["input_hash"]
                               for row in map(json.loads, package["batteries.jsonl"].decode("utf-8").splitlines())},
-             "issues": issue_plan(batteries, tag)}
+             "issues": issue_plan(batteries, tag), "profile": quality_profile(batteries, tag)}
     paths = build_paths(output, state)
     for party_id, delivery, files in deliveries:
         _write(paths["ingest"] / "deliveries" / party_id / delivery, files)
@@ -683,7 +741,7 @@ def prepare(batteries=0, tag=None, output=OUTPUT, now=time.time, new_build=False
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m data.simulator", description=__doc__.split("\n\n")[0])
     parser.add_argument("--batteries", type=int, default=0,
-                        help=f"batteries to add (0-{MAX_BATTERIES}); about a fifth carry a seeded data issue")
+                        help=f"batteries to add (0-{MAX_BATTERIES}); some carry seeded data issues")
     parser.add_argument("--tag", help="a separate copy: suffix every record ID with this tag")
     parser.add_argument("--new-build", action="store_true", help="start a new build even if the series exists")
     parser.add_argument("--output", default=str(OUTPUT), help="output folder (default: output/)")

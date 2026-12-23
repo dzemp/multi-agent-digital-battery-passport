@@ -21,10 +21,11 @@ from .compliance import ComplianceCommands
 from .lifecycle import LifecycleCommands
 from .lifecycle import status_label as lifecycle_status_label
 from .package import check_package
+from .reads import PassportReads, latest_lot_claims, supplier_claims
 from .store import SCHEMA_VERSION, ConflictError, format_utc, parse_utc
 
 COMMAND_ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
-REPORT_SCHEMA_VERSION = "2"
+REPORT_SCHEMA_VERSION = "3"
 FOLDER = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 LOT_ID = re.compile(r"^[A-Z0-9-]{1,50}$")
 EVIDENCE_KINDS = {"supplier_claim", "transport_record", "corrected_claim", "other", "adverse_report", "audit_report"}
@@ -32,6 +33,8 @@ JSON_EVIDENCE_KINDS = {"adverse_report", "audit_report"}
 CLAIM_KINDS = {"supplier_claim", "corrected_claim"}
 MAX_JSON_EVIDENCE_BYTES = 16 * 1024
 CONTENT_TYPES = {"application/json", "application/pdf", "text/plain", "image/png", "image/jpeg"}
+OUTBOX_SUMMARY = ("outbox_id", "kind", "subject", "status", "attempts", "lease_until", "last_error",
+                  "created_utc", "done_utc")
 
 
 class CommandError(Exception):
@@ -509,9 +512,21 @@ class PassportService(ComplianceCommands, LifecycleCommands):
     def _enqueue_lot_triggers(self, tx, lot_id):
         if not self.agent_mode:
             return
-        for state in tx.select("PassportState"):
-            if lot_id in domain.split_ids(state["lot_ids"]):
-                self._enqueue_supplier_trigger(tx, lot_id, state["battery_id"])
+        # A successor inherits its predecessor's composition for the committed build.
+        membership = {(r["build_id"], r["battery_id"]) for r in tx.select(
+            "PackageComposition", lot_id=lot_id, columns=("build_id", "battery_id"))}
+        sources = {battery for _, battery in membership}
+        predecessors = {}
+        for link in tx.select("PassportLinks", link_type="predecessor", linked_id=sources,
+                              columns=("battery_id", "linked_id")):
+            predecessors.setdefault(link["battery_id"], link["linked_id"])
+        for state in tx.select("PassportState", battery_id=sources | predecessors.keys(),
+                               columns=("battery_id", "build_id", "lot_ids")):
+            battery = state["battery_id"]
+            if ((state["build_id"], battery) in membership or
+                (state["build_id"], predecessors.get(battery)) in membership) and \
+                    lot_id in domain.split_ids(state["lot_ids"]):
+                self._enqueue_supplier_trigger(tx, lot_id, battery)
 
     def schedule_due_watch(self, now=None):
         """Persist one Watch trigger per ISO week; the SQL outbox survives app restarts."""
@@ -520,9 +535,17 @@ class PassportService(ComplianceCommands, LifecycleCommands):
         moment = now or parse_utc(self.clock())
         iso = moment.isocalendar()
         trigger_id = f"watch-{iso.year}-w{iso.week:02d}"
+        filters = {"kind": "agent_trigger", "subject": "battery-due-diligence", "columns": ("payload",)}
+
+        def exists(tx):
+            return any(json.loads(row["payload"]).get("trigger_id") == trigger_id for row in
+                       tx.select("Outbox", **filters))
+
+        with self.store.read() as tx:
+            if exists(tx):
+                return False
         with self.store.transaction() as tx:
-            if any(json.loads(row["payload"]).get("trigger_id") == trigger_id for row in
-                   tx.select("Outbox", kind="agent_trigger")):
+            if exists(tx):
                 return False
             self.enqueue_agent_trigger(tx, {"kind": "watch", "subject": "battery-due-diligence"}, trigger_id)
         return True
@@ -538,10 +561,13 @@ class PassportService(ComplianceCommands, LifecycleCommands):
         return [{"battery_id": r["linked_id"], "link_type": r["link_type"]}
                 for r in tx.select("PassportLinks", battery_id=battery_id)]
 
-    def list_passports(self):
+    def list_passports(self, battery_ids=None):
         with self.store.read() as tx:
-            return [domain.public_view(s, *self._views(tx, s), self._links(tx, s["battery_id"]))
-                    for s in tx.select("PassportState")]
+            return PassportReads(tx, battery_ids).public_rows()
+
+    def passport_listing(self, battery_ids=None):
+        with self.store.read() as tx:
+            return PassportReads(tx, battery_ids).listing()
 
     def public_passport(self, battery_id):
         with self.store.read() as tx:
@@ -556,7 +582,7 @@ class PassportService(ComplianceCommands, LifecycleCommands):
             version, receipt = self._views(tx, state)
             package_row = self.package_row(tx, state)
             lots = domain.split_ids(state["lot_ids"])
-            reviews = [r for r in tx.select("Reviews") if r["lot_id"] in lots]
+            reviews = tx.select("Reviews", lot_id=lots)
             inputs = self.inputs(tx, package_row)
             life = self.lifecycle_view(tx, battery_id)
             result = {"public": domain.public_view(state, version, receipt, self._links(tx, battery_id)),
@@ -574,61 +600,30 @@ class PassportService(ComplianceCommands, LifecycleCommands):
 
     @staticmethod
     def _claims(tx):
-        claims = [r for r in tx.select("ConnectorMessages") if r["message_type"] == "supplier_claim"]
-        return claims, {r["party_id"] for r in tx.select("Parties") if r["revoked"]}
+        return supplier_claims(tx)
 
-    def report_rows(self):
+    def report_rows(self, battery_ids=None):
         with self.store.read() as tx:
-            claims, revoked = self._claims(tx)
-            rows = []
-            for state in tx.select("PassportState"):
-                inputs = self.inputs(tx, self.package_row(tx, state))
-                shares = domain.recycled_shares(inputs["composition"], inputs["lots"])
-                approved = [r for r in tx.select("SecondLifeRequests", battery_id=state["battery_id"])
-                            if r["status"] == "approved"]
-                lots = {k: tx.get("PackageLots", state["build_id"], k) for k in domain.split_ids(state["lot_ids"])}
-                lots = {k: v for k, v in lots.items() if v}
-                statuses = {k: domain.claim_status(v, claims, revoked) for k, v in lots.items()}
-                rows.append(domain.report_row(state, *self._views(tx, state), shares,
-                                              self.successor(tx, state["battery_id"]),
-                                              approved[-1]["illustrative_value_eur"] if approved else None,
-                                              domain.footprint_verified(state, lots, statuses)))
-            return rows
+            return PassportReads(tx, battery_ids).report()[0]
 
-    def lot_claim_rows(self):
+    def lot_claim_rows(self, lot_ids=None):
         """report.v_lot_claim_status: the latest delivered version of every lot."""
         with self.store.read() as tx:
-            sequence = {p["build_id"]: p["build_sequence"] for p in tx.select("Packages")}
-            latest = {}
-            for lot in tx.select("PackageLots"):
-                current = latest.get(lot["lot_id"])
-                if current is None or sequence[lot["build_id"]] > sequence[current["build_id"]]:
-                    latest[lot["lot_id"]] = lot
-            claims, revoked = self._claims(tx)
-            cases = {c["lot_id"]: c["status"] for c in tx.select("ComplianceCases")}
-            return [domain.lot_claim_row(latest[k], domain.claim_status(latest[k], claims, revoked),
-                                         cases.get(k, "none"))
-                    for k in sorted(latest)]
+            return latest_lot_claims(tx, lot_ids)
 
     def report_export(self, now=None):
         """The v2 reporting export the operator copies to Fabric: passport rows and lot-claim rows, one export ID."""
         moment = parse_utc(now or self.clock())
+        with self.store.read() as tx:
+            rows, lots = PassportReads(tx).report(lot_claim_ids=None)
         return {"schema_version": REPORT_SCHEMA_VERSION, "export_id": moment.strftime("EXP-%Y%m%dT%H%M%SZ"),
-                "generated_utc": moment.strftime("%Y-%m-%dT%H:%M:%SZ"), "rows": self.report_rows(),
-                "lot_claims": self.lot_claim_rows(), "data_label": "synthetic"}
+                "generated_utc": moment.strftime("%Y-%m-%dT%H:%M:%SZ"), "rows": rows,
+                "lot_claims": lots, "data_label": "synthetic"}
 
     def board(self, battery_ids=None):
         """Coverage over produced batteries; successor passports from a second life are counted separately."""
-        rows = [r for r in self.report_rows() if battery_ids is None or r["battery_id"] in battery_ids]
         with self.store.read() as tx:
-            successors = {r["battery_id"] for r in tx.select("PassportLinks", link_type="predecessor")
-                          if battery_ids is None or r["battery_id"] in battery_ids}
-        produced = [r for r in rows if r["battery_id"] not in successors]
-        committed = sum(1 for r in produced if r["committed_version"])
-        text = f"{committed} of {len(produced)} passports committed"
-        if successors:
-            text += f"; {len(successors)} successor passport{'s' if len(successors) > 1 else ''}"
-        return {"committed": committed, "total": len(produced), "successors": len(successors), "text": text}
+            return PassportReads(tx, battery_ids).board()
 
     def list_reviews(self):
         with self.store.read() as tx:
@@ -640,11 +635,11 @@ class PassportService(ComplianceCommands, LifecycleCommands):
 
     def audit(self, limit=50):
         with self.store.read() as tx:
-            return tx.select("AuditEvents")[-limit:]
+            return list(reversed(tx.select("AuditEvents", limit=limit, descending=True)))
 
     def outbox(self):
         with self.store.read() as tx:
-            return [{k: v for k, v in r.items() if k != "payload"} for r in tx.select("Outbox")]
+            return tx.select("Outbox", columns=OUTBOX_SUMMARY)
 
     def evidence_content(self, evidence_id):
         with self.store.read() as tx:

@@ -114,14 +114,17 @@ class CompositionTests(unittest.TestCase):
                                    "fabric-capacity": "[parameters('deployFabric')]"})
 
     def test_default_models_cover_every_agent_contract_model(self):
+        from passport.decision_model import DEPLOYMENT, MODEL, VERSION
         from passport.agent_contracts import ROLES
 
         models = self.main["parameters"]["models"]["defaultValue"]
         deployed = [(m["model"]["name"], m["model"]["version"]) for m in models]
         self.assertEqual(len(deployed), len(set(deployed)))
-        self.assertEqual(set(deployed), {(role["model"], role["version"]) for role in ROLES.values()})
+        self.assertEqual(set(deployed), {(role["model"], role["version"]) for role in ROLES.values()}
+                         | {(MODEL, VERSION)})
         for model in models:
-            self.assertEqual(model["name"], model["model"]["name"])
+            self.assertEqual(model["name"], DEPLOYMENT if model["model"]["format"] == "Microsoft"
+                             else model["model"]["name"])
 
     def test_app_parameters_output_feeds_the_app_template(self):
         app = compiled(MODULES / "app.bicep")["parameters"]
@@ -210,8 +213,9 @@ class OrchestratorParityTests(unittest.TestCase):
         main = compiled(INFRA / "main.bicep")
         parameters = main["parameters"]
         bicep_models = parameters["models"]["defaultValue"]
-        self.assertEqual([{"name": m["name"], "version": m["model"]["version"], "sku": m["sku"]["name"],
-                           "capacity": m["sku"]["capacity"]} for m in bicep_models],
+        self.assertEqual([{"name": m["name"], "model_name": m["model"]["name"],
+                           "format": m["model"]["format"], "version": m["model"]["version"],
+                           "sku": m["sku"]["name"], "capacity": m["sku"]["capacity"]} for m in bicep_models],
                          [dict(m) for m in config.DEFAULT_MODELS])
         self.assertEqual(parameters["vmSize"]["defaultValue"], config.VM_SIZE)
         self.assertEqual(parameters["vmAdminUsername"]["defaultValue"], config.VM_ADMIN)

@@ -53,10 +53,10 @@
   <span class="pill corner{% if view.reason_ai %} ai{% endif %}">{{ view.reason_label }}</span>
   <h2 class="panel-title" id="why">{{ brand.icon("hold", 20) }} {{ 'Why it is on hold' if view.open else 'Why it was on hold' }}</h2>
   <p style="font-size:17px; margin:0"{% if view.reason_ai %} data-ai-generated="true" data-provenance-id="{{ view.provenance_id }}"{% endif %}>{{ view.reason }}</p>
-  <div class="affected"><span class="muted">Affected batteries:</span>
-  {% for battery in view.batteries %}<strong>{{ battery.battery_id }}</strong> <span class="status tone-{{ battery.status.tone }}">{{ battery.status.text }}</span>{% endfor %}
-  </div>
+  {% set held = view.batteries|selectattr("status.code", "equalto", "held")|list|length %}
+  <p class="affected"><span class="muted">Impacted batteries:</span> <a href="#impacted">{{ held }} of {{ view.batteries|length }} on hold now</a></p>
 </section>
+{% with batteries=view.batteries %}{% include "_impacted.html" %}{% endwith %}
 
 {% if view.comparison %}
 <section class="section" aria-labelledby="compare">

@@ -32,7 +32,7 @@ from data.pipeline.deliveries import DELIVERY_MANIFEST
 from data.pipeline.flows import (EXPORT_FILE, EXPORT_ID, LOT_CLAIM_COLUMNS, LOT_CLAIMS_FILE, STATUS_COLUMNS, TABLES,
                                  measure_tables)
 from data.pipeline.rules import canonical
-from dbp_mvp import MvpError, fabric, powerbi, smoke, supply
+from dbp_mvp import MvpError, deploy, fabric, powerbi, smoke, supply
 from dbp_mvp.config import MARKER
 
 if str(ROOT / "app") not in sys.path:
@@ -363,7 +363,8 @@ PLANTS = {"B-001": "PLANT-SE", "B-002": "PLANT-SE", "B-003": "PLANT-DE", "B-004"
 
 
 def status_rows(committed=("B-001",)):
-    return [{"battery_id": battery, "model_id": simulator.MODEL_ID, "plant_id": PLANTS[battery],
+    return [{"battery_id": battery, "series_id": "SERIES-MAIN", "model_id": simulator.MODEL_ID,
+             "plant_id": PLANTS[battery],
              "batch_id": "BATCH-1", "chemistry": "NMC811", "rated_kwh": 75.0, "eligibility": "eligible",
              "hold_reason": None, "lifecycle_status": "active", "committed_version": 1 if battery in committed else 0,
              "committed_utc": "2026-11-12T08:00:00Z" if battery in committed else None,
@@ -376,14 +377,15 @@ def status_rows(committed=("B-001",)):
 
 
 def lot_claims():
-    return [{"lot_id": lot, "supplier_id": supplier, "material": material, "claim_status": status,
+    return [{"lot_id": lot, "series_id": "SERIES-MAIN", "supplier_id": supplier, "material": material,
+             "claim_status": status,
              "case_state": "none", "fields_complete": 1, "data_label": "synthetic"}
             for lot, supplier, material, status in (("LOT-LI-A", "SUP-LI", "lithium", "verified"),
                                                     ("LOT-LI-B", "SUP-LI", "lithium", "missing"))]
 
 
 def status_export(rows=None, export_id="EXP-20261112T080000Z"):
-    return json.dumps({"schema_version": "2", "export_id": export_id, "generated_utc": "2026-11-12T08:00:00Z",
+    return json.dumps({"schema_version": "3", "export_id": export_id, "generated_utc": "2026-11-12T08:00:00Z",
                        "rows": status_rows() if rows is None else rows, "lot_claims": lot_claims(),
                        "data_label": "synthetic"})
 
@@ -770,6 +772,28 @@ class SupplyTests(FabricCase):
         self.assertEqual(self.capacity.actions, ["resume", "suspend"])
         self.assertIn("WARNING: using the local package instead of Fabric's", self.printed)
 
+    def test_a_tagged_series_builds_in_fabric_beside_the_main_one(self):
+        main = self.supply()
+        tagged = self.supply(tag="T1")
+        self.assertEqual((tagged["package_source"], tagged["reason"]), ("fabric", None))
+        self.assertNotEqual(main["build_id"], tagged["build_id"])
+        state = simulator.load_state(self.output, "T1")
+        self.assertEqual(self.gold_files(tagged["build_id"]),
+                         read_folder(simulator.build_paths(self.output, state)["package"]))
+        inputs = self.fake.table("gold", "battery_inputs")
+        self.assertEqual(sorted({(row["build_id"], row["series_id"]) for row in inputs}),
+                         sorted({(main["build_id"], "SERIES-MAIN"), (tagged["build_id"], "SERIES-MAIN-T1")}))
+        self.assertEqual(len(inputs), 10)
+
+    def test_fabric_run_supply_takes_only_a_played_tag(self):
+        state = mock.Mock()
+        for kwargs, message in (({"flow": "status", "tag": "T1"}, "--tag belongs to fabric run supply"),
+                                ({"flow": "supply", "tag": "T1", "new_build": True}, "a tagged series keeps its one"),
+                                ({"flow": "supply", "tag": "T9"}, r"Series T9 is not prepared on this machine.*"
+                                                                  r"run prepare --tag T9")):
+            with self.subTest(kwargs), self.assertRaisesRegex(MvpError, message):
+                deploy.fabric_run(self.config, self.az, state, runtime=mock.Mock(output=self.output), **kwargs)
+
     def test_a_delivery_changed_under_the_same_id_is_refused(self):
         self.supply()
         workspace = next(iter(self.fake.workspaces))
@@ -931,9 +955,9 @@ class ReportTests(FabricCase):
             self.publish(get=lambda url, token: (403, '{"error": "forbidden"}'))
         with self.assertRaisesRegex(MvpError, "The status export could not be made: The export has no rows"):
             self.publish(get=lambda url, token: (200, status_export(rows=[])))
-        with self.assertRaisesRegex(MvpError, "not a version 2 export with an export ID"):
+        with self.assertRaisesRegex(MvpError, "not a version 3 export with an export ID"):
             self.publish(get=lambda url, token: (200, json.dumps({"rows": status_rows()})))
-        with self.assertRaisesRegex(MvpError, "not a version 2 export with an export ID"):
+        with self.assertRaisesRegex(MvpError, "not a version 3 export with an export ID"):
             self.publish(get=lambda url, token: (200, status_export(export_id="EXP-1")))
         self.assertEqual((self.capacity.actions, self.fake.calls), ([], []))
 
@@ -1000,7 +1024,7 @@ class ReportTests(FabricCase):
 
 REPORT_TABLES = ("success_measures", "measures_by_plant", "supplier_completeness", "passport_status_current",
                  "lot_claim_status_current")
-REPORT_PAGES = ["overview", "readiness", "suppliers", "footprint", "finance", "trust"]
+REPORT_PAGES = ["overview", "readiness", "suppliers", "footprint", "finance", "series", "trust"]
 
 
 class ReportingDefinitionTests(unittest.TestCase):
@@ -1043,7 +1067,7 @@ class ReportingDefinitionTests(unittest.TestCase):
                 if "+ 0" in block:
                     self.assertIn("BLANK()", block, f"{path.stem}: {block.splitlines()[0]}")
 
-    def test_the_report_has_six_audience_pages_on_reporting_tables(self):
+    def test_the_report_has_seven_audience_pages_on_reporting_tables(self):
         folder = powerbi.REPORT_FOLDER
         model = {path.stem: path.read_text(encoding="utf-8") for path in
                  (powerbi.FOLDER / "definition" / "tables").glob("*.tmdl")}
@@ -1137,14 +1161,26 @@ class SeedTests(FabricCase):
                                               r"yet; .* rerun with --from B6\.$"):
             self.seed(post=refuse)
 
-    def test_an_intake_blob_with_other_content_is_not_overwritten(self):
+    def test_an_intake_blob_with_other_content_is_kept_and_leads_to_one_new_build(self):
         state = supply.prepare(self.config, output=self.output)
         self.app.blobs.put("intake", f"{state['build_id']}/batches.jsonl", b"[]")
-        with self.assertRaisesRegex(MvpError, rf"intake/{state['build_id']}/batches\.jsonl already exists with "
-                                              "other content"):
-            self.seed()
-        self.assertEqual(self.app.uploaded, [])
+        result = self.seed()
+        self.assertTrue(result["rebuilt"])
+        self.assertNotEqual(result["build_id"], state["build_id"])
+        self.assertEqual(result["import_outcome"], "imported")
+        self.assertIn(f"The app's intake already holds {state['build_id']} with other content; preparing a new "
+                      "build.", self.printed)
         self.assertEqual(self.app.blobs.get("intake", f"{state['build_id']}/batches.jsonl"), b"[]")
+        self.assertFalse(any(name.startswith(state["build_id"] + "/") for name in self.app.uploaded))
+
+    def test_a_conflict_on_the_new_build_too_is_refused(self):
+        def conflict(container, build_id, files, sleep, out):
+            raise supply.IntakeConflict(f"intake/{build_id}/manifest.json already exists with other content.")
+
+        with mock.patch.object(supply, "upload_intake", side_effect=conflict) as upload, \
+                self.assertRaisesRegex(MvpError, "already exists with other content"):
+            self.seed()
+        self.assertEqual(upload.call_count, 2)
 
     def test_the_app_status_report_fits_the_fabric_export_and_the_measure_tables_match_the_app(self):
         self.supply()
@@ -1156,18 +1192,10 @@ class SeedTests(FabricCase):
         lot = {"lot_id": "LOT-1", "supplier_id": "SUP-1", "material": "lithium", "present_fields": "",
                "required_fields": ""}
         self.assertEqual(tuple(domain.lot_claim_row(lot)), LOT_CLAIM_COLUMNS)
-        reports = []
-
-        def get_report(url, token):
-            status, text = self.app.get(url, token)
-            reports.append(json.loads(text))
-            return status, text
-
-        result = self.publish(get=get_report)
-        [report] = reports
+        report = self.app.service.report_export()
         self.assertEqual(len(report["rows"]), 5)
+        result = self.publish(get=self.app.get)
         self.assertRegex(result["export_id"], EXPORT_ID)
-        self.assertEqual(result["export_id"], report["export_id"])
         self.assertEqual((result["rows"], result["lot_claims"]), (5, len(report["lot_claims"])))
         expected = measure_tables(report["rows"], report["lot_claims"],
                                   {"export_id": result["export_id"], "generated_utc": report["generated_utc"]})

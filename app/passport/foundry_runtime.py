@@ -9,7 +9,8 @@ from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
 from openai import OpenAI
 
-from .agent_contracts import CONTRACT, ROLES
+from . import decision_model
+from .agent_contracts import CONTRACT, ROLES, SECTIONS
 from .prompt_shields import PromptShield, content_safety_endpoint
 
 PROTOCOLS = {"openai/responses": "responses", "openai/v1/responses": "responses", "invocations": "invocations"}
@@ -81,14 +82,50 @@ class FoundryRunner:
         metadata = {"hosting": spec["kind"], "agent_name": spec["name"], "agent_version": spec["version"],
                     "model": spec["model"], "model_version": spec["model_version"], "contract": CONTRACT,
                     "evidence_level": "foundry_response", "input_tokens": None, "output_tokens": None}
+        decision_config = self.config.get("decision")
+        selected = None
+        decision_state = None
+        if decision_config and not prompt_shadow and role in ("carbon", "issuance", "lifecycle", "supplier"):
+            decision_state = {section: reader(task_id, role, section) for section in SECTIONS[role]}
+            remaining = 120 - (time.monotonic() - started)
+            if remaining <= 0:
+                raise TimeoutError("Agent activation exceeded 120 seconds.")
+            selected = decision_model.run(
+                self.endpoint, decision_config["deployment"], role, decision_state, self.credential,
+                threshold=decision_config.get("threshold", decision_model.DEFAULT_THRESHOLD),
+                timeout=remaining)
+            self._record_decision(metadata, selected, decision_config)
+            if role in ("carbon", "issuance") or (role == "lifecycle" and selected["action"] == "defer"):
+                metadata.update(hosting="decision", agent_version="decision-1.1",
+                                model=decision_config["model"], model_version=decision_config["version"],
+                                agent_name=spec["name"], evidence_level="decision_response",
+                                non_ai_fields=["reason"])
+                usage = {"model": decision_config["model"],
+                         "input_tokens": selected["usage"].get("input_tokens"),
+                         "output_tokens": selected["usage"].get("output_tokens")}
+                metadata["model_usage"] = [usage]
+                for key in ("input_tokens", "output_tokens"):
+                    value = usage[key]
+                    metadata[key] = value if type(value) is int and value >= 0 else None
+                metadata["latency_ms"] = round((time.monotonic() - started) * 1000)
+                return {"action": selected["action"],
+                        "reason": decision_model.reason(
+                            role, selected["action"], selected["probability"], decision_state,
+                            decision_config.get("threshold", decision_model.DEFAULT_THRESHOLD)),
+                        "evidence_ids": ([decision_state["event"]["event_id"]]
+                                         if role == "lifecycle" and decision_state["event"].get("event_id")
+                                         else [])}, metadata
         if spec["kind"] == "hosted":
             # Endpoints are discovered after deployment, never accepted from a model or HTTP request.
             protocol, endpoint, query = hosted_endpoint(self.endpoint, spec["name"], spec["endpoint"])
             if protocol != ("invocations" if role == "lifecycle" else "responses"):
                 raise ValueError(f"The {role} endpoint uses the wrong hosted protocol.")
             token = self.credential.get_token("https://ai.azure.com/.default").token
+            remaining = 120 - (time.monotonic() - started)
+            if remaining <= 0:
+                raise TimeoutError("Agent activation exceeded 120 seconds.")
             if role == "lifecycle":
-                with httpx.Client(timeout=120) as client:
+                with httpx.Client(timeout=remaining) as client:
                     response = client.post(endpoint, json={"task_id": task_id, "attempt_id": attempt_id},
                                            headers={"Authorization": f"Bearer {token}"})
                     response.raise_for_status()
@@ -98,7 +135,7 @@ class FoundryRunner:
                 metadata.update({key: usage[key] for key in ("input_tokens", "output_tokens")
                                  if type(usage.get(key)) is int and usage[key] >= 0})
             else:
-                with OpenAI(base_url=endpoint, api_key=token, default_query=query, timeout=120,
+                with OpenAI(base_url=endpoint, api_key=token, default_query=query, timeout=remaining,
                             max_retries=0) as client:
                     raw = client.responses.with_raw_response.create(
                         input=f"Assess task {task_id}, attempt {attempt_id}. Use its pinned sections.",
@@ -155,7 +192,40 @@ class FoundryRunner:
                         raise RuntimeError("Agent failed to finish within its step budget.")
             metadata.update(input_tokens=input_tokens if usage_known else None,
                             output_tokens=output_tokens if usage_known else None)
+        if selected and role in ("lifecycle", "supplier"):
+            self._record_decision(metadata, selected, decision_config)
+            metadata["language_model_action"] = decision.get("action")
+            if decision.get("action") != selected["action"]:
+                decision = {
+                    "action": "defer",
+                    "reason": decision_model.reason(
+                        role, "defer", selected["probability"], decision_state,
+                        decision_config.get("threshold", decision_model.DEFAULT_THRESHOLD)),
+                    "evidence_ids": decision.get("evidence_ids", []),
+                }
+                metadata["non_ai_fields"] = ["reason"]
         metadata["latency_ms"] = round((time.monotonic() - started) * 1000)
         if prompt_shadow:
             metadata["hosting"] = "prompt_evaluation_shadow"
         return decision, metadata
+
+    @staticmethod
+    def _record_decision(metadata, selected, decision_config):
+        decision_model_name = decision_config["model"]
+        decision_usage = {"model": decision_model_name,
+                          "input_tokens": selected["usage"].get("input_tokens"),
+                          "output_tokens": selected["usage"].get("output_tokens")}
+        metadata.update(decision_model=decision_model_name,
+                        decision_model_version=decision_config["version"],
+                        decision_action=selected["action"],
+                        decision_probability=round(selected["probability"], 4),
+                        decision_threshold=decision_config.get("threshold", decision_model.DEFAULT_THRESHOLD))
+        if metadata["model"] == decision_model_name:
+            usage = [decision_usage]
+        else:
+            usage = [{"model": metadata["model"], "input_tokens": metadata.get("input_tokens"),
+                      "output_tokens": metadata.get("output_tokens")}, decision_usage]
+        metadata["model_usage"] = usage
+        for key in ("input_tokens", "output_tokens"):
+            values = [entry.get(key) for entry in usage]
+            metadata[key] = sum(values) if all(type(value) is int and value >= 0 for value in values) else None
