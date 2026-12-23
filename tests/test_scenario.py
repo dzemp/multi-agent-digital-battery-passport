@@ -12,6 +12,7 @@ import re
 import tempfile
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -337,7 +338,7 @@ class VariedSeriesTests(unittest.TestCase):
     record every agent answer against the expected one, and continue when an answer differs."""
 
     def play(self, double=None):
-        bench = Bench("S3", extra=8, double=double)
+        bench = Bench("A7", extra=18, double=double)
         self.addCleanup(bench.close)
         return bench, bench.run("prepare", "review", "complete", "aftercare")
 
@@ -347,20 +348,20 @@ class VariedSeriesTests(unittest.TestCase):
     def test_seeded_issues_go_to_the_pipeline_or_people_and_open_ones_stay_held(self):
         bench, results = self.play()
         series = bench.series
-        self.assertEqual(sorted(series.issues.values()), sorted(simulator.ISSUES))
+        self.assertEqual(set(series.issues.values()), set(simulator.ISSUES))
         self.assertEqual({act: verdict for act, (verdict, _) in results.items()},
                          {"prepare": PASS, "review": PASS, "complete": PASS, "aftercare": PASS})
         for _, register in results.values():
             self.assertEqual([c["name"] for c in register.data["checkpoints"] if not c["ok"]], [])
             self.assertEqual(register.deviations(), [])
         prepare = results["prepare"][1].data
-        self.assertEqual(prepare["seeded_issues"], {kind: 1 for kind in simulator.ISSUES})
+        self.assertEqual(prepare["seeded_issues"], dict(Counter(series.issues.values())))
         self.assertEqual(len(prepare["accuracy"]), len([s for s in prepare["steps"] if s["role"] in
                                                         ("supplier", "carbon", "issuance")]))
         view = bench.view()
         published = {b for b in series.batteries if view.committed(b)}
         self.assertEqual(published, set(series.final_published))
-        self.assertEqual(len(published), 9)
+        self.assertEqual(len(published), 16)
         self.assertEqual({b for b in series.blocked if view.blocked(b)}, set(series.blocked))
         self.assertEqual([lot for lot in series.open_lots if view.open_review(lot) or view.open_case(lot)],
                          list(series.open_lots))
@@ -386,7 +387,7 @@ class VariedSeriesTests(unittest.TestCase):
         self.assertIn("checkpoints that differed: 1", prepare.data["message"])
 
     def test_the_story_refuses_a_series_with_seeded_issues(self):
-        bench = Bench("S3", extra=8)
+        bench = Bench("A7", extra=18)
         self.addCleanup(bench.close)
         runner = bench.runner("story")
         self.assertEqual(runner.execute("story"), STOPPED)
@@ -901,6 +902,29 @@ class TenantTests(Workspace):
         self.assertEqual(report["mode"], "deployed")
         self.assertIn("9 of 10 credential checks passed, 1 not exercised", self.printed)
         self.assertTrue((self.output / "credential_negatives" / "deployed" / "report.md").is_file())
+
+
+class TagSeedTests(unittest.TestCase):
+    def test_a_tagged_series_builds_its_package_in_fabric_before_the_app_imports_it(self):
+        calls, printed = [], []
+        runtime = mock.Mock(output=Path("out"))
+        runtime.container.return_value.__enter__ = lambda self: "intake"
+        runtime.container.return_value.__exit__ = lambda self, *exc: None
+        runner = SimpleNamespace(out=printed.append)
+        built = {"build_id": "BUILD-T1-X", "package_source": "fabric", "reason": None}
+        with mock.patch.object(acts.simulator, "load_state", return_value=None), \
+                mock.patch.object(acts.supply, "run_supply", side_effect=lambda *a, **k: calls.append(
+                    ("fabric", k["tag"])) or built), \
+                mock.patch.object(acts.supply, "seed_app", side_effect=lambda *a, **k: calls.append(
+                    ("seed", k["tag"]))), \
+                mock.patch.object(acts.deploy, "seed_aftersales"):
+            for fabric_on, expected in ((True, [("fabric", "T1"), ("seed", "T1")]), (False, [("seed", "T1")])):
+                calls.clear()
+                with self.subTest(deploy_fabric=fabric_on):
+                    acts._tag_seed(make_config(deploy_fabric=fabric_on), None, APP_ID, APP_URL,
+                                   {"appStorageUrl": "https://storage"}, "T1", runtime)(runner)
+                    self.assertEqual(calls, expected)
+        self.assertIn("  Series T1 package BUILD-T1-X source: fabric.", printed)
 
 
 class RunCommandTests(Workspace):

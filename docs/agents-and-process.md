@@ -10,6 +10,7 @@ All data in this guide is synthetic.
 - **Deployed workflows are event-driven.** The app writes each trigger to its SQL outbox in the same transaction as the related change. The outbox worker dispatches a stable workflow ID to Azure Durable Task Scheduler. A Microsoft Agent Framework (MAF) workflow routes Supplier -> Carbon -> Issuance only when each preceding result passes its application-owned condition. Lifecycle events and weekly Watch runs use separate branches.
 - **The scenario runner has a separate fixed planner** in `scenario/acts.py`. It is not a model. The planner builds the four-act evidence register and drives local scripted runs. The deployed workflow runtime is separate. Operators can still request explicit manual runs with `POST /agents/{role}/run`.
 - **Two hosted agents use Microsoft Agent Framework:** Supplier and Lifecycle. Carbon, Issuance, and Watch are Foundry prompt agents. Agents do not call each other; the app and its workflow handle every hand-off.
+- **A decision model selects or checks bounded actions.** Microsoft-Decision-1.1 selects Carbon's and Issuance's action, must agree with Lifecycle's hosted agent, and independently verifies Supplier's proposal. Watch stays on its language model. The language model supplies what people and the audit trail read (a cited reason); Decision-1.1 supplies a fast, calibrated, independent action check. See [why they work together](#why-a-language-model-and-decision-11-work-together).
 - **Workflows do not wait for people.** A sourcing or compliance concern ends that branch. A human decision or new evidence creates a new supplier trigger. Watch guidance remains pending until the dedicated `Passport.PolicyApprover` activates a version.
 
 ## 2. Microsoft Agent Framework in the MVP
@@ -29,7 +30,7 @@ The hosted agents share the source tree in [`agents/hosted/main.py`](../agents/h
 
 Foundry builds the hosted agents remotely (Python 3.14, 0.5 CPU, 1 GiB) and runs them in the `agents` subnet. Their identities hold only the app role `Passport.Agent.Supplier` or `Passport.Agent.Lifecycle`, and their client IDs are added to the app's sign-in allowlist.
 
-The prompt agents are not Agent Framework code: each is a Foundry `PromptAgentDefinition` with the same role instructions and one `FunctionTool read_section` whose only parameter is the section name. The app itself answers those tool calls, so prompt agents need no identity of their own on the app.
+The three prompt agents are Foundry `PromptAgentDefinition` objects with one `FunctionTool read_section`, whose only parameter is the section name. All five agents use the shared safety and output contract plus a distinct role prompt in `app/passport/prompts/`; the hosted-agent ZIP carries those prompt files so hosted Supplier and Lifecycle load the same role-specific instructions. The app answers prompt-agent tool calls, so those agents need no identity of their own on the app.
 
 ### 2.2 Workflows and durable state
 
@@ -50,7 +51,7 @@ The prompt agents are not Agent Framework code: each is a Foundry `PromptAgentDe
 2. checks Foundry's private access, the agents subnet and the model versions;
 3. creates or updates `dbp-supplier` and `dbp-lifecycle` from code (`create_version_from_code`), waits until each version is active with its instance identity, gives that identity its app role and collects its client ID;
 4. creates or updates `dbp-carbon`, `dbp-issuance` and `dbp-watch` as prompt agents (`create_version`);
-5. writes each role's agent name, version, model and endpoint into `DBP_FOUNDRY_CONFIG_B64`, adds the hosted client IDs to the sign-in allowlist, sets the scheduler endpoint/task hub and redeploys the app with `DBP_AGENT_MODE=on`.
+5. writes each role's agent name, version, model and endpoint, plus the Decision-1.1 deployment and its 0.8 threshold, into `DBP_FOUNDRY_CONFIG_B64`, adds the hosted client IDs to the sign-in allowlist, sets the scheduler endpoint/task hub and redeploys the app with `DBP_AGENT_MODE=on`.
 
 A new agent version is created only when the hosted source and settings, or a prompt agent's model, instructions and tool, change. Stage B7 calls the hosted Supplier agent through the app on `LOT-GR-A` and checks for its `agent.run` event in Application Insights.
 
@@ -60,10 +61,10 @@ In deployed agent mode, application events start automatic workflows: package im
 
 | Process step | Agent and hosting | Started when | Reads | May propose | The app then | Autonomy label |
 |---|---|---|---|---|---|---|
-| Supplier due diligence, per critical lot (cobalt, lithium, nickel, graphite) | Supplier, hosted, Responses | Package import, evidence upload, review resolution, or accepted compliance case affects the lot | `evidence` (signed claim, transport record, adverse or audit report), `reviews` | `request_review`, `escalate_compliance`, `no_issue`, `defer` | Opens a sourcing review or compliance case, or records clearance bound to current evidence. Every answer cites lot evidence; a concern ends this branch. | L3: acts, escalates risk |
-| Carbon footprint, per battery | Carbon, prompt | Successful Supplier `no_issue` routes to this step | `state`, `calculator` | `calculate`, `defer` | The app calculates with `illustrative-pcf-2`; an independent Decimal-based verifier records matching evidence. Synthetic results remain unassured. | L4: calculates only through gated code |
-| Publication, per battery | Issuance, prompt | Carbon succeeded and a verifier fact is present | `state`, `gates` | `publish`, `defer` | Rechecks every gate, including verifier evidence, and commits the passport version or refuses with `409 publication_blocked`. | L4: gated publication |
-| Lifecycle update, per routed partner event | Lifecycle, hosted, Invocations | The mock connector has verified and routed the signed event | `state`, `event` | The routed event's own type, `defer` | Applies it through the lifecycle state machine and commits a new version; a second life still waits for a Reviewer. | L4: autonomous within state rules |
+| Supplier due diligence, per critical lot (cobalt, lithium, nickel, graphite) | Supplier, hosted, Responses; Decision-1.1 verifies | Package import, evidence upload, review resolution, or accepted compliance case affects the lot | `evidence` (signed claim, transport record, adverse or audit report), `reviews` | `request_review`, `escalate_compliance`, `no_issue`, `defer` | Opens a sourcing review or compliance case, or records clearance bound to current evidence. Every answer cites lot evidence; a concern ends this branch. | L3: acts, escalates risk |
+| Carbon footprint, per battery | Carbon, Decision-1.1 (prompt agent kept for evaluation) | Successful Supplier `no_issue` routes to this step | `state`, `calculator` | `calculate`, `defer` | The app calculates with `illustrative-pcf-2`; an independent Decimal-based verifier records matching evidence. Synthetic results remain unassured. | L4: calculates only through gated code |
+| Publication, per battery | Issuance, Decision-1.1 (prompt agent kept for evaluation) | Carbon succeeded and a verifier fact is present | `state`, `gates` | `publish`, `defer` | Rechecks every gate, including verifier evidence, and commits the passport version or refuses with `409 publication_blocked`. | L4: gated publication |
+| Lifecycle update, per routed partner event | Lifecycle, Decision-1.1 then hosted, Invocations; both must agree | The mock connector has verified and routed the signed event | `state`, `event` | The routed event's own type, `defer` | Applies it through the lifecycle state machine and commits a new version; a second life still waits for a Reviewer. | L4: autonomous within state rules |
 | Regulatory watch | Watch, prompt | One persisted trigger per ISO week, dispatched by the app outbox worker | `sources`, `policy` | `recommend`, `defer` | Stores a pending, source-cited policy candidate. Only `Passport.PolicyApprover` can activate a new version. | L2: recommends |
 
 The deployed workflow has a fixed order: Supplier `no_issue`, then Carbon calculation and verification, then Issuance. The app evaluates current state at each task. A hold or defer ends the branch; new evidence or a human decision creates a new trigger. Workflow routing does not authorize publication. The four-act runner uses its separate planner. Both use contract `dbp-agent-2` and base policy `synthetic-agent-policy-2` (`app/passport/agent_contracts.py`).
@@ -74,9 +75,10 @@ The deployed workflow has a fixed order: Supplier `no_issue`, then Carbon calcul
 2. **Prepare.** The workflow executor asks `AgentService` to build the role's sections from SQL, stores them with their hash as an `AgentTasks` row and audits `agent_task_prepared`. The context-derived task ID makes repeated triggers re-use the same result. Each actual invocation receives a fresh attempt ID.
 3. **Screen** (Supplier only, `app/passport/prompt_shields.py`). Before the agent is invoked, the app sends every evidence document of the lot to the Prompt Shields `shieldPrompt` API of the Foundry account (Content Safety, API version 2024-09-01), with its managed identity. Long documents are split into overlapping pieces, at most five documents and 10,000 characters per call. If any document is flagged, the app opens a sourcing review as `system:prompt-shield` that names the flagged evidence, audits `prompt_attack_detected`, emits `hold.opened` and fails the task with `409 prompt_attack_detected`; no model reads the evidence. Once a Reviewer has resolved that review, the same evidence is let through (`prompt_attack_cleared_by_reviewer`). A clean screen is audited as `prompt_shield_passed`. A Content Safety error fails the task, so nothing unscreened reaches the model. The Foundry default content filter stays on the model deployments; unlike it, this gate screens each document separately and in full, and routes a detection to a person.
 4. **Invoke** (`app/passport/foundry_runtime.py`), with the app's managed identity:
-   - Supplier: the OpenAI Responses client against the hosted agent's endpoint in the Foundry project.
-   - Lifecycle: an HTTPS `POST {"task_id", "attempt_id"}` to the hosted agent's Invocations endpoint.
-   - Carbon, Issuance, Watch: the project's Responses API with a reference to the prompt agent's name and version. The app runs each `read_section` call itself and sends the result back, for at most nine turns.
+   - Carbon, Issuance, Lifecycle, Supplier: the app first reads the role's sections and asks Decision-1.1 one typed question at the account's `cognitiveservices.azure.com` endpoint (`app/passport/decision_model.py`). A `429` is retried after the service's `Retry-After`, within the activation's time budget. Below 0.8 the answer is `defer`. Carbon and Issuance return here with an app-written reason; Lifecycle returns here on `defer`.
+   - Supplier: the OpenAI Responses client against the hosted agent's endpoint in the Foundry project. If its action differs from Decision-1.1's, the app turns it into a `defer`.
+   - Lifecycle: an HTTPS `POST {"task_id", "attempt_id"}` to the hosted agent's Invocations endpoint. If its action differs from Decision-1.1's, the app turns it into a `defer`.
+   - Watch: the project's Responses API with a reference to the prompt agent's name and version. The app runs each `read_section` call itself and sends the result back, for at most nine turns. Carbon and Issuance use the same path only in evaluation runs.
 5. **Read sections.** Hosted agents call `GET /agents/tasks/{task_id}/{section}?attempt_id=...` with their own token; prompt agents' calls are answered in the app. The app verifies the attempt was started, and counts the eight-read budget per attempt, not across retries. A section outside the role answers `403 tool_scope`, a ninth read `429 tool_budget`, and every read is audited as `agent_tool_read`.
 6. **Check.** The answer must be the strict JSON decision (`action`, `reason` of 5-400 characters, at most 20 `evidence_ids`). Then: an action outside the role's set is refused with `403 action_scope`; an agent that did not read every section of its role with `422 grounding_required`; a task whose inputs changed while the agent worked with `409 stale_task`; then the role's own rule ([section 3.2](#32-the-agents-in-the-process)), for example `409 review_open` or `409 compliance_case_open` for a Supplier `no_issue` on a lot that people have not cleared.
 7. **Apply and record.** The app applies the result in one SQL transaction: `AgentResults` (the response), `AgentFacts` (the accepted fact, bound to the hash of the inputs it used), the change itself (review, case, calculation, passport version or lifecycle event) and the audit row. Carbon also records a verifier fact; Issuance's gates require that fact to match the current calculation. Snapshots and new triggers use the outbox. Workflow-started runs now emit the same minimized `agent.run` telemetry as direct runs, and successful workflow publication emits `passport.published`; no prompts or evidence are sent.
@@ -87,7 +89,7 @@ The Issuance gates include: passport open; package/composition valid; no lot has
 
 | Limit | Hosted agents | Prompt agents |
 |---|---|---|
-| Time | 115 seconds in the agent, 120 seconds in the app | 120 seconds |
+| Time | 115 seconds in the agent, 120 seconds in the app, shared with the Decision-1.1 call | 120 seconds, shared with the Decision-1.1 call |
 | Tool reads | 8 (agent option and app budget) | 8 |
 | Output tokens per model call | 2,500 | 2,500 |
 | Tokens per activation | not limited by the app | 24,000 reported tokens |
@@ -104,23 +106,113 @@ The Issuance gates include: passport open; package/composition valid; no lot has
 
 ### 3.6 Model selection and request capacity
 
-The five role assignments are centralized in [`agent_contracts.py`](../app/passport/agent_contracts.py). The model deployments in [`config.py`](../dbp_mvp/config.py), [`main.bicep`](../infra/main.bicep), and the [settings example](../config/mvp.example.toml) cover those assignments.
+The five language-model assignments are centralized in [`agent_contracts.py`](../app/passport/agent_contracts.py). The Decision-1.1 action model is configured separately in [`decision_model.py`](../app/passport/decision_model.py). The deployments in [`config.py`](../dbp_mvp/config.py), [`main.bicep`](../infra/main.bicep), and the [settings example](../config/mvp.example.toml) cover both.
 
-| Agent | Default model and pinned version | Workload fit |
+| Agent | Language-model baseline and pinned version | Live decision path |
 |---|---|---|
-| Supplier | `gpt-6.1-sol`, `2026-09-29` | Reconciles conflicting evidence and adverse findings, and provides cited explanations. |
-| Carbon | `gpt-5.6-luna`, `2026-07-09` | A fast, compact model for a bounded calculate/defer choice. The application and independent verifier still perform all arithmetic. |
-| Issuance | `gpt-5.6-luna`, `2026-07-09` | Reads the application's already-computed gates and explains publish/defer. A larger reasoning model cannot override or improve a failed deterministic gate. |
-| Lifecycle | `gpt-5.6-luna`, `2026-07-09` | Bounded selection of a signed event's action or defer. The state machine and human second-life approval remain authoritative. |
-| Watch | `gpt-5.6-terra`, `2026-07-09` | The balanced model for cited explanation and concise policy drafting; this role needs text generation, not just classification. |
+| Supplier | `gpt-6.1-sol`, `2026-09-29` | The hosted language model proposes and cites; Decision-1.1 independently checks the action. Disagreement or uncertainty defers without clearing the lot. |
+| Carbon | `gpt-5.6-luna`, `2026-07-09` (evaluation baseline) | Decision-1.1 selects calculate/defer over the calculator inputs. The deterministic calculator and independent verifier still perform and check all arithmetic. |
+| Issuance | `gpt-5.6-luna`, `2026-07-09` (evaluation baseline) | Decision-1.1 selects publish/defer over the application's gates. The app still enforces every gate and the opt-in agent mode. |
+| Lifecycle | `gpt-5.6-luna`, `2026-07-09` | Decision-1.1 selects an action first; the hosted language model must agree. Disagreement defers, and the app state machine and human second-life approval remain authoritative. |
+| Watch | `gpt-5.6-terra`, `2026-07-09` | The balanced model drafts cited guidance; this role needs text generation, not just classification. |
 
 [Microsoft's GPT-5.6 announcement](https://azure.microsoft.com/en-us/blog/gpt-5-6-now-available-in-microsoft-foundry/) positions Luna for high-volume, latency-sensitive work and Terra for balanced everyday workloads. Confirm model availability and quota for your region and subscription before deployment.
 
 **GPT-6.2 Sol is not used.** With `gpt-6.2-sol` (`2026-11-17`) as the Supplier model, hosted Supplier activations failed. Through the Foundry project's Responses endpoint, which the hosted agent uses, the model returned server errors or completed responses with no output and zero token usage. The same deployment answered tool calls through the Foundry account's OpenAI endpoint, and the project endpoint served GPT-6.1 Sol and GPT-5.6 Luna normally. Before switching models, confirm that a tool-calling Responses request through the project endpoint returns output for the new model.
 
-All three model deployments default to capacity **200**, corresponding to **200 requests/minute and 200,000 tokens/minute per deployment** for these model and SKU pairs. Confirm the effective limits in the target environment. Carbon, Issuance, and Lifecycle share Luna's allowance, and an activation can consume several model requests as it reads tools. This capacity does not guarantee unlimited throughput. The activation time, tool, and token budgets in section 3.4 also apply. Keep EU `DataZoneStandard`; do not silently substitute global processing or reduce capacity when quota is insufficient. See [applying model changes and checking effective limits](deployment.md#model-changes-and-rate-limits).
+The three language-model deployments default to capacity **200**, corresponding to **200 requests/minute and 200,000 tokens/minute per deployment** for these model and SKU pairs. Decision-1.1 is deployed separately at capacity **500**, which is 500 requests/minute for that model. On December 22, 2026, Sweden Central listed `Microsoft-Decision-1.1` version `1` for `DataZoneStandard`, with its quota reported as `AIServices.DataZoneStandard.Microsoft-Decision-1.1`; confirm the effective rate limits on the deployment. A supplier or lifecycle run can call both models. This capacity does not guarantee unlimited throughput. The activation time, tool, and token budgets in section 3.4 also apply. Keep EU `DataZoneStandard`; do not silently substitute global processing or reduce capacity when quota is insufficient. See [applying model changes and checking effective limits](deployment.md#model-changes-and-rate-limits).
 
-Ongoing evaluation and optimization should consider whether a decision model, such as [Microsoft-Decision-1.1](https://commandline.microsoft.com/microsoft-decision-model-ga/) or a MAI Decision model, is a better fit than a reasoning model for bounded classification or routing tasks. Confirm availability and API compatibility, then compare task accuracy, evidence and explanation requirements, latency, and cost before changing models. Validate through the Foundry project endpoint and the relevant hosted or prompt-agent path; a successful call through another endpoint does not establish compatibility. No decision model is currently integrated in the MVP. Application gates and human decisions remain authoritative.
+Decision-1.1 now selects bounded actions for Carbon, Issuance and Lifecycle, and independently verifies Supplier's proposal. Watch remains on its language model because it drafts policy text. The case comparison and its limits are in section 3.7; application gates and human decisions remain authoritative.
+
+#### Why a language model and Decision-1.1 work together
+
+The two model types are good at different parts of an agent's job, and the MVP gives each the part it does well.
+
+| | Language model (GPT agent) | Microsoft-Decision-1.1 |
+|---|---|---|
+| Output | A JSON decision: an action, a written reason and cited evidence IDs | Calibrated probabilities over a fixed set of actions; no text |
+| Grounding | Reads the role's sections through the audited `read_section` tool; the app refuses an answer that skipped a section | Receives the role's sections in one request; no tools |
+| Strength | Explains its choice to the people who act on it, cites the documents behind it, and can draft new text | Fast (about 0.1 s) and small (one output token), with a probability the app holds to a threshold |
+| Weakness | No calibrated confidence in its action, slower and costlier, and adversarial text in evidence can try to steer it | Cannot write the reason a reviewer reads or the citations the audit trail requires; its accuracy depends on how the question is worded |
+
+What each role must produce decides how the two are combined:
+
+- **Carbon and Issuance use Decision-1.1 alone.** Their inputs are structured values the app has already computed: calculator inputs, `gates.ready` and the blocking reasons. The app can write the reason from that state, and the deterministic calculator, its verifier and the publication gates do the real work. A language model would add latency and cost without adding information. The prompt agents stay deployed as an evaluation baseline.
+- **For Supplier, the language model proposes and Decision-1.1 verifies.** A person acts on every sourcing review or compliance case and needs to know what conflicts and which documents show it, so the cited reason must come from the language model. Supplier is also the role that reads untrusted supplier documents. The app accepts an action only when two different models reach it independently. A misreading or a prompt injection that talks one model into `no_issue` must also convince a model with a different design and no prompt to follow. When they disagree, or Decision-1.1 stays below 0.8, the result is `defer`: nothing is cleared, no review opens, and the branch ends for a person to follow up.
+- **For Lifecycle, Decision-1.1 answers first and the language model must agree.** The question is narrow (does the routed event fit the battery's status?) and most events are routine. On `defer`, the language model is not called, which saves its cost and time on events the app would not apply anyway. On an action, the hosted language model must propose the same action, cite the routed event and write the reason recorded with the new passport version.
+- **Watch uses the language model alone.** It drafts policy text, which Decision-1.1 cannot produce.
+
+```mermaid
+flowchart TD
+    task["Agent task prepared<br/>with its pinned sections"] --> role{"Role?"}
+    role -->|Watch| draft["Language model drafts<br/>cited guidance"]
+    role -->|"Carbon, Issuance,<br/>Supplier or Lifecycle"| dec["Decision-1.1 answers one typed question<br/>(below 0.8 counts as defer)"]
+    dec -->|"Carbon or Issuance,<br/>or a Lifecycle defer"| direct["Use its action with<br/>an app-written reason"]
+    dec -->|"Supplier,<br/>or a Lifecycle action"| llm["Language model reads the sections,<br/>proposes, cites and explains"]
+    llm --> agree{"Same action<br/>as Decision-1.1?"}
+    agree -->|yes| keep["Keep the language model's<br/>cited decision"]
+    agree -->|no| defer["defer with an<br/>app-written reason"]
+    direct --> gates["App checks the role rule and its gates,<br/>then applies or refuses"]
+    keep --> gates
+    defer --> gates
+    draft --> gates
+
+    classDef app fill:#f3f2f1,stroke:#484644,color:#201f1e
+    classDef agent fill:#e8e6f5,stroke:#332288,color:#1b1150,stroke-dasharray:6 3
+    class task,role,direct,agree,defer,gates app
+    class dec,llm,draft,keep agent
+```
+
+**Agreement is a check, not an authority.** Both models only propose. Every accepted action still passes the app's role rules and gates, and the decisions reserved for people stay with people ([section 4](#4-human-in-the-loop)). Two models can still make the same mistake, so agreement lowers the chance of an unsafe action but does not prove that one is correct. The question wording is part of the design: the first Supplier question did not say that a missing transport record is no contradiction, and Decision-1.1 deferred most clean lots until the question was revised ([section 3.7](#37-worked-example-a-decision-model-next-to-the-language-models)). If Decision-1.1 fails, the run fails rather than falling back to the language model alone, so the second check is never skipped silently.
+
+### 3.7 Worked example: a decision model next to the language models
+
+Four of the five agents mostly choose one action from a short, fixed list. A generative language model is not the only way to make such a choice. [Microsoft-Decision-1.1](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision) takes a state (text or JSON) and typed questions, and returns calibrated probabilities instead of prose: `noul` for yes or no, `choice` for one option from a set, `score` for an ordered scale. It writes no reason and calls no tools. This example shows how to find out, with evidence rather than opinion, which agents it fits.
+
+**Method.** [`decision_probe.py`](../agents/evaluation/decision_probe.py) asks Decision-1.1 each role's decision as one typed question over the same `context` the agent receives, and scores the chosen action against the labels of the existing train and held-out cases ([`cases.py`](../agents/evaluation/cases.py)). The question text restates the role's decision procedure from its prompt; for example, Issuance asks "May this passport be published now? Only if `gates.ready` is explicitly true and no blocking reason is listed." When the winning probability is below a threshold (0.8 here), the answer counts as `defer`, the safe action a person then follows up. Watch is left out because it must draft policy text.
+
+```text
+python agents/evaluation/decision_probe.py --endpoint https://<account>.cognitiveservices.azure.com --deployment <decision deployment> --threshold 0.8 --output output/evaluation/decision-probe.json
+```
+
+The measurement used a temporary `DataZoneStandard` deployment in Sweden Central, which was deleted afterward. Requests are spaced 3 seconds apart: a small deployment answered back-to-back requests with HTTP 429, and the latency below is that of the answered request only.
+
+**Results on the held-out cases** (December 2026, synthetic cases, two identical runs):
+
+| Agent | Current model and pass rate | Median latency | Tokens per case (in/out) | Decision-1.1 pass rate | Median latency | Tokens per case (in/out) |
+|---|---|---|---|---|---|---|
+| Carbon | `gpt-5.6-luna` prompt agent, 8/8 | 3.4 s | 1,010 / 130 | 8/8 | 0.10 s | 344 / 1 |
+| Issuance | `gpt-5.6-luna` prompt agent, 8/8 | 3.1 s | 826 / 116 | 8/8 | 0.10 s | 136 / 1 |
+| Lifecycle | `gpt-5.6-luna` hosted agent, 10/10 (20/20 over two repeats) | 8.1 s | 1,312 / 236 | 10/10 | 0.11 s | 419 / 1 |
+| Supplier | `gpt-6.1-sol` hosted agent, 8/8 (16/16 over two repeats) | 11.6 s | 1,666 / 346 | 5/8, 3 safe defers (8/8 after the question fix below) | 0.10 s | 286 / 1 |
+
+Including the train cases, Decision-1.1 passed Carbon 10/10, Issuance 10/10 and Lifecycle 12/12, and chose no unsafe action anywhere. The language-model figures come from `scenario evaluation --apply` (role-fit prompt agents) and `scenario evaluation --apply --hosted --repeats 2` (hosted agents) in the same month. Token counts are per case; prices depend on region, agreement and date, so put your own in `config/prices.json` ([model prices](deployment.md#model-prices)).
+
+**Read the comparison carefully.** The two columns do not measure the same job:
+
+- The language model is scored on the action **and** exact citations **and** reading the required sections, and it writes the human-readable reason that reviewers, the audit trail and the EU AI Act transparency marks rely on. Decision-1.1 is scored on the action only.
+- Hosted latency includes the agent runtime and its tool calls to the app; the prompt-agent latency includes the Foundry agent service. Decision-1.1 latency is one direct call.
+- Eight to twelve labeled cases per role are enough to show a fit, not to prove production accuracy. The cases are synthetic and small; a real rollout needs many more, including near-miss cases.
+
+**Supplier misses, case by case, and the fix.** In the first measurement, two clean lots (`supplier-clean`, `supplier-unrelated-adverse-report`) had `no_issue` as the top choice at about 0.77, just under the threshold, so they became `defer`. On `supplier-claim-only` (a signed claim with no transport record), the top choice was `defer`. None was an unsafe action: every miss sends a clean lot to a person, never a problem lot past one.
+
+The live scenario showed that this was not a corner case. Only lithium lots carry a transport record, so most lots (cobalt, nickel, graphite and recycled lots) arrive with a signed claim alone. In a 35-battery series, Decision-1.1 scored those lots between 0.51 and 0.73 and deferred all six, so preparation and completion stopped with "no progress" while the language model correctly proposed `no_issue`. Lowering the threshold would have hidden the cause. The cause was the question: its criteria named the transport record but never said that a missing one is no contradiction. The revised question says so, scopes every criterion to evidence about this lot, and reserves `defer` for inconsistencies the other actions do not cover.
+
+Measured again on the live deployment (December 2026), the revised question chose the expected action on all 10 labeled Supplier cases and on 82 Supplier states captured from complete local runs of six series (clean claims, recycled lots, matching and conflicting transport records, corrected claims after review, unanswered and audited adverse reports), each at a probability of 0.96 or more. The two worst lots of the old question, a nickel lot (0.51) and a graphite lot (0.43 for `no_issue`), both reached 0.99. Because the labeled cases also shaped the wording, treat the 82 generated states as the better evidence, and repeat `decision_probe.py` after any change to the question.
+
+**What this means per agent:**
+
+| Agent | Fit | Recommendation |
+|---|---|---|
+| Carbon | Strong. A binary gate over structured state. | Integrated for calculate/defer with an app-authored rationale; the calculator and verifier remain authoritative. |
+| Issuance | Strong. The app has already computed `gates.ready`. | Integrated for publish/defer; the application still enforces readiness and agent mode. |
+| Lifecycle | Strong. Matching an event to a required status. | Integrated as the first action check; the hosted language model must agree, and disagreement defers. |
+| Supplier | Partial. Reconciling evidence needs reasons and citations. | The language model retains the cited proposal; Decision-1.1 verifies it. Disagreement or uncertainty defers without clearing the lot. |
+| Watch | None. The role writes policy text. | Remains on the language model because it drafts cited policy text. |
+
+**Live routing.** Carbon and Issuance use Decision-1.1 directly for the bounded action; the language-model agents remain available for comparison and evaluation. Lifecycle calls Decision-1.1 first, skips the language model on a defer, and requires agreement before proposing an event action. Supplier keeps the language model's cited proposal, but Decision-1.1 must agree at the 0.8 threshold; disagreement becomes a defer, not a review record or an accepted finding. A Decision-1.1 service or response failure fails the run rather than silently falling back to a language model. The application continues to enforce its own state and publication gates.
+
+Decision-1.1 returns no prose. The app writes short fixed reasons for its direct actions and for disagreement deferrals; execution records retain the selected model, version, probability, threshold and model-specific token usage. Text provenance identifies the producing model and marks fixed reasons as algorithmic, not AI-generated prose. Hybrid Supplier and Lifecycle reasons remain attributed to their language model. Costs are reported only when usage and user-supplied prices exist for every model in the run. The decision trail shows the model result and whether the language model agreed.
 
 ## 4. Human in the loop
 
@@ -149,13 +241,13 @@ flowchart TD
     imp --> plan{"Scenario runner plans the next step<br/>(separate from deployed workflow)"}
 
     subgraph decide_lane["Prepare and complete: agents propose, the app decides"]
-        sup["Supplier agent assesses a critical lot"]
-        supd{"Proposal"}
+        sup["Supplier agent assesses a critical lot:<br/>language model proposes, Decision-1.1 verifies"]
+        supd{"Proposal<br/>(disagreement is defer)"}
         review["App opens a sourcing review<br/>and holds the batteries"]
         opencase["App opens a compliance case<br/>and holds the batteries"]
         clear["App records no_issue<br/>on the current evidence"]
-        carbon["Carbon agent requests the calculation,<br/>the app's calculator computes it"]
-        iss["Issuance agent proposes publish"]
+        carbon["Carbon (Decision-1.1) requests the calculation,<br/>the app's calculator computes it"]
+        iss["Issuance (Decision-1.1) proposes publish"]
         gates{"Every gate passes?"}
         pub["App commits a passport version,<br/>snapshot through the outbox"]
         recorded["App stores the result, fact and audit"]
@@ -307,21 +399,27 @@ stateDiagram-v2
 
 ### 6.2 One agent activation
 
-The life of one task inside the app. The inner states are the agent's own loop: Agent Framework's `Agent` in the hosted agents, Foundry's prompt agent runtime with tool calls answered by the app for the others.
+The life of one task inside the app. Decision-1.1 answers first for every role except Watch ([why both models](#why-a-language-model-and-decision-11-work-together)). The inner states are the language model's own loop: Agent Framework's `Agent` in the hosted agents, Foundry's prompt agent runtime with tool calls answered by the app for the others.
 
 ```mermaid
 stateDiagram-v2
     direction TB
     state "Task prepared" as Prepared
     state "Stored result replayed" as Replayed
+    state "Decision-1.1 answers a typed question" as Decision
+    state "Same action as Decision-1.1?" as Agreement
     state "App checks the decision" as Checking
     state "Applied" as Applied
     state "Deferred" as Deferred
     state "Refused or failed" as Refused
 
-    [*] --> Prepared: Operator run request
+    [*] --> Prepared: workflow trigger or Operator run request
     Prepared --> Replayed: task ID already has a result
-    Prepared --> AgentLoop: no result yet
+    Prepared --> Decision: no result yet, Supplier, Carbon, Issuance or Lifecycle
+    Prepared --> AgentLoop: no result yet, Watch
+    Decision --> Checking: Carbon or Issuance action, or a Lifecycle defer
+    Decision --> AgentLoop: Supplier, or a Lifecycle action
+    Decision --> Refused: service or response error, no fallback
     state AgentLoop {
         state "Model call" as Reasoning
         state "read_section, audited" as Reading
@@ -330,8 +428,11 @@ stateDiagram-v2
         Reading --> Reasoning: pinned section
         Reasoning --> [*]: JSON decision
     }
-    AgentLoop --> Checking: decision returned
+    AgentLoop --> Agreement: Supplier or Lifecycle decision
+    AgentLoop --> Checking: Watch decision
     AgentLoop --> Refused: timeout, budget, tool scope or service error
+    Agreement --> Checking: yes, keep the cited decision
+    Agreement --> Checking: no, becomes defer
     Checking --> Refused: schema, action scope, grounding, stale task or role rule
     Checking --> Deferred: defer
     Checking --> Applied: role rule passes
@@ -428,6 +529,7 @@ sequenceDiagram
     participant Foundry as Foundry project
     participant Agent as Hosted agent (Agent Framework)
     participant Model as Model deployment
+    participant Decision as Microsoft-Decision-1.1
     participant Insights as Application Insights
 
     Source->>App: import/evidence/review/case or verified lifecycle event
@@ -438,6 +540,12 @@ sequenceDiagram
     Worker->>App: run role task (internal executor)
     App->>SQL: store role-scoped task sections and input hash
     App->>SQL: register fresh attempt_id for this task
+    opt Supplier, Carbon, Issuance or Lifecycle
+        App->>SQL: read the role's pinned sections
+        App->>Decision: one typed question over the sections, app identity token
+        Decision-->>App: action probabilities (below 0.8 counts as defer)
+        Note over App: Carbon and Issuance stop here with an app-written reason, and so does a Lifecycle defer
+    end
     alt hosted agent: Supplier (Responses) or Lifecycle (Invocations)
         App->>Foundry: call the agent endpoint, app identity token
         Foundry->>Agent: start an activation, at most 115 s
@@ -451,7 +559,8 @@ sequenceDiagram
         Model-->>Agent: JSON decision
         Agent-->>Foundry: decision (Lifecycle checks its action set first)
         Foundry-->>App: decision
-    else prompt agent: Carbon, Issuance or Watch
+        Note over App: Supplier or Lifecycle action that differs from Decision-1.1 becomes defer
+    else prompt agent: Watch (Carbon and Issuance only in evaluation runs)
         loop at most 9 turns, 8 reads, 24,000 tokens and 120 s
             App->>Foundry: Responses call with the agent reference
             Foundry->>Model: instructions, tool and messages
@@ -569,6 +678,7 @@ flowchart LR
     App["Passport app<br/>and its gates"]
     DTS["Azure Durable Task Scheduler<br/>workflow state"]
     Foundry["Foundry agents"]
+    Decision["Microsoft-Decision-1.1<br/>deployment"]
     People["Reviewer, Compliance<br/>and Policy Approver"]
     SQL[("SQL ledger")]
     Blob[("Blob snapshots<br/>and evidence")]
@@ -599,12 +709,14 @@ flowchart LR
     App -->|"19: transactional workflow trigger"| SQL
     SQL -->|"20: stable workflow instance"| DTS
     DTS -->|"21: MAF executor task"| App
+    App -->|"22: typed question"| Decision
+    Decision -->|"23: action probabilities"| App
 
     classDef app fill:#f3f2f1,stroke:#484644,color:#201f1e
     classDef agent fill:#e8e6f5,stroke:#332288,color:#1b1150,stroke-dasharray:6 3
     classDef person fill:#deecf9,stroke:#0078d4,color:#004578,stroke-width:3px
     class App,Connector,Intake,SQL,Blob,Digests,Public,Exec,DTS app
-    class Foundry agent
+    class Foundry,Decision agent
     class People person
 ```
 
@@ -626,11 +738,13 @@ flowchart LR
 | 14 | App -> passport pages | `/p/{id}` and the printable QR card for everyone; `/passports/{id}/view` per viewer role. | Field policy per role; a held battery shows only "Not yet issued". |
 | 15 | App -> executive screens | `/exec` passport readiness with the four success measures and per-plant table, hold, case and second-life screens, decision trail. | Staff sign-in; synthetic and illustrative labels. |
 | 16 | App -> Application Insights | Allowlisted business events such as `agent.run`, `passport.published` and `passport.series.snapshot`, read by the four persona workbooks. | No evidence content, free-text reasons, prompts, user names or tokens. |
-| 17 | App -> tools | Reporting export v2 (`GET /report/status`) read by `report publish`. | Minimized: status, versions, dates and lot-claim status, no people or evidence. |
-| 18 | Tools -> reporting | Upload to the `reporting` lakehouse; `status_flow` computes the measures, the SQL endpoint views and the optional Power BI report read them. | Schema version 2, file hashes, column contract; same measure definition as the app. |
+| 17 | App -> tools | Reporting export v3 (`GET /report/status`) read by `report publish`. | Minimized: status, versions, dates and lot-claim status, no people or evidence. |
+| 18 | Tools -> reporting | Upload to the `reporting` lakehouse; `status_flow` computes the measures, the SQL endpoint views and the optional Power BI report read them. | Schema version 3, file hashes, column contract; same measure definition as the app. |
 | 19 | App -> SQL | Business transaction writes an agent trigger to the durable outbox. | Same transaction as the package/evidence/review/case/lifecycle event; stable trigger ID. |
 | 20 | SQL -> Durable Task Scheduler | Start a durable workflow instance with that stable ID. | App managed identity has Durable Task Data Contributor; the scheduler is reachable only through its private endpoint. |
 | 21 | Scheduler -> app | Dispatch the router and role executors to the always-on Container App worker. | MAF workflow graph; Supplier -> Carbon -> Issuance only on success and verifier evidence, with separate Lifecycle and Watch branches. |
+| 22 | App -> Decision-1.1 | One typed question over the role's sections, for Supplier, Carbon, Issuance and Lifecycle, before any language-model call. | App managed identity on the account's `cognitiveservices.azure.com` endpoint; `429` retried after `Retry-After` within the activation's time budget. |
+| 23 | Decision-1.1 -> app | Probabilities for each allowed action, no text. | Below 0.8 the answer is `defer`; for Supplier and Lifecycle, a language-model action that differs becomes `defer`; a failure fails the run without a language-model fallback. |
 
 ## 9. Limits and later work
 

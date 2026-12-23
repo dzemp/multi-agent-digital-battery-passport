@@ -189,7 +189,7 @@
 
 {% if view.operator %}
 <section class="section" aria-labelledby="queue">
-  <div class="section-head"><h2 id="queue">{{ brand.icon("database", 22) }} Snapshot queue (outbox)</h2><p>The worker writes each published passport copy to Blob Storage.</p></div>
+  <div class="section-head"><h2 id="queue">{{ brand.icon("database", 22) }} Snapshot queue (outbox)</h2><p>The worker writes each published passport copy to Blob Storage. Showing active and failed items and the last 25 completed items.</p></div>
   <div class="worker">
     <span class="muted small">Worker</span><span class="status tone-{{ view.worker.state.tone }}">{{ view.worker.state.text }}</span>
     {% if view.worker.last_error %}<p class="error">Last error: {{ view.worker.last_error }}</p>{% endif %}

@@ -209,13 +209,16 @@ def public_view(state, version_row, receipt, links=()):
     }
 
 
-def report_row(state, version_row, receipt, shares, successor_id=None, second_life_value=None, verified=False):
+def report_row(state, version_row, receipt, shares, successor_id=None, second_life_value=None, verified=False,
+               series_id=None):
     """One row of report.v_passport_status, the minimized reporting copy that Fabric receives.
 
     No people, files, suppliers or hashes. footprint_verified: a published footprint whose battery has at least
-    one critical lot and every critical lot carries a verified signed claim (see footprint_verified below)."""
+    one critical lot and every critical lot carries a verified signed claim (see footprint_verified below).
+    series_id: the production series of the battery's build."""
     return {
         "battery_id": state["battery_id"],
+        "series_id": series_id,
         "model_id": state["model_id"],
         "plant_id": state["plant_id"],
         "batch_id": state["batch_id"],
@@ -255,11 +258,12 @@ def claim_status(lot, claims, revoked_parties):
     return "invalid" if rows else "missing"
 
 
-def lot_claim_row(lot, status="missing", case_state="none"):
+def lot_claim_row(lot, status="missing", case_state="none", series_id=None):
     """One row of report.v_lot_claim_status. case_state is the status of the lot's latest compliance case (open or
-    accepted), or none."""
+    accepted), or none; series_id the production series of the lot's newest delivery."""
     return {
         "lot_id": lot["lot_id"],
+        "series_id": series_id,
         "supplier_id": lot["supplier_id"],
         "material": lot["material"],
         "claim_status": status,

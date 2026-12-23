@@ -83,7 +83,7 @@ class Events:
         execution = body.get("execution") or {}
         code = exec_views.outcome_code(status, body)
         tokens_in, tokens_out = execution.get("input_tokens"), execution.get("output_tokens")
-        cost = exec_views.price_of(self.prices, execution.get("model"), tokens_in, tokens_out)
+        cost = exec_views.price_execution(self.prices, execution)
         usd = cost if cost is not None and (self.prices or {}).get("currency") == "USD" else None
         source = (self.prices or {}).get("source")
         price_version = ((source if source and telemetry.VALUE.fullmatch(source) else "custom")
@@ -259,12 +259,8 @@ class Events:
         if not force and self._last_snapshot is not None and now - self._last_snapshot < self.snapshot_seconds:
             return
         self._last_snapshot = now
-        with self.service.store.read() as tx:
-            ordered, _ = exec_views.all_series(tx)
-        for series_id in ordered[:5]:
-            snap = exec_views.series_snapshot(self.service, series_id)
-            if not snap:
-                continue
+        for snap in exec_views.series_snapshots(self.service, limit=5):
+            series_id = snap["series_id"]
             self.telemetry.emit("passport.series.snapshot", series_id=series_id,
                                 **{k: snap[k] for k in SNAPSHOT_MEASURES})
             for plant in snap["plants"]:

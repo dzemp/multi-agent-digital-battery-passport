@@ -1,6 +1,6 @@
 {
   "properties": {
-    "description": "Synthetic battery passport MVP: the app's report export v2 in reporting -> history, current status and lot claims, and the measure tables.",
+    "description": "Synthetic battery passport MVP: the app's report export v3 in reporting -> history, current status and lot claims, and the measure tables.",
     "parameters": {
       "export_id": {"type": "string", "defaultValue": ""}
     },

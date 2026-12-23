@@ -111,7 +111,8 @@ def _main_seed(config, state, app_id, app_url, runtime):
 
 
 def _tag_seed(config, az, app_id, app_url, outputs, tag, runtime):
-    """A tagged series: its local package imported and its evidence uploaded, as stage B6 does for the main one."""
+    """A tagged series: its package built in Fabric when Fabric is deployed (locally otherwise), imported, and its
+    evidence uploaded, as stages B5 and B6 do for the main one."""
     def seed(runner):
         existing = simulator.load_state(runtime.output, tag)
         if existing and existing["batteries"] != config.extra_batteries:
@@ -120,6 +121,11 @@ def _tag_seed(config, az, app_id, app_url, outputs, tag, runtime):
                                 f"now {config.extra_batteries}. Use a new --tag.")
         try:
             with runtime.container(outputs["appStorageUrl"], supply.INTAKE) as container:
+                if config.deploy_fabric:
+                    built = supply.run_supply(config, az, outputs, send=runtime.fabric_send, sleep=runtime.sleep,
+                                              output=runtime.output, out=runner.out, tag=tag)
+                    runner.out(f"  Series {tag} package {built['build_id']} source: {built['package_source']}"
+                               + (f" ({built['reason']})" if built["reason"] else "") + ".")
                 supply.seed_app(config, az, app_url, app_id, container, runtime.http_post, runtime.http_post_multipart,
                                 runtime.sleep, runtime.output, runner.out, tag=tag)
                 prepared = simulator.load_state(runtime.output, tag)

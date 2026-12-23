@@ -32,24 +32,38 @@ evaluation = false            # allow 'python -m dbp_mvp scenario evaluation --a
 credential_negatives = false  # allow 'scenario credential_negatives --apply': rejected test messages stay in the
                               # deployed app's append-only connector log
 
-# Model deployments in the Foundry account. Omit to use the defaults, which match the agents' model roles:
-# Each of these model/SKU pairs maps capacity 200 to 200 RPM and 200,000 TPM in Sweden Central (checked 16 November 2026).
+# Model deployments in the Foundry account. Omit to use the defaults, which cover all live model roles:
+# OpenAI deployments use capacity 200; Decision-1.1 uses capacity 500 (500 requests per minute). Confirm effective limits in Foundry.
 # Limits are shared by every agent using that deployment; tool turns each consume a model request.
-# An explicit [[models]] list replaces all defaults: include all three, and apply changes through stage A1.
+# An explicit [[models]] list replaces all defaults: include all four, and apply changes through stage A1.
 # [[models]]
 # name = "gpt-6.1-sol"
+# model_name = "gpt-6.1-sol"
+# format = "OpenAI"
 # version = "2026-09-29"
 # sku = "DataZoneStandard"   # prompts processed within the location's Microsoft-defined data zone (EU zone for swedencentral)
 # capacity = 200
 #
 # [[models]]
 # name = "gpt-5.6-luna"
+# model_name = "gpt-5.6-luna"
+# format = "OpenAI"
 # version = "2026-07-09"
 # sku = "DataZoneStandard"
 # capacity = 200
 #
 # [[models]]
 # name = "gpt-5.6-terra"
+# model_name = "gpt-5.6-terra"
+# format = "OpenAI"
 # version = "2026-07-09"
 # sku = "DataZoneStandard"
 # capacity = 200
+#
+# [[models]]
+# name = "decision-1.1"
+# model_name = "Microsoft-Decision-1.1"
+# format = "Microsoft"
+# version = "1"
+# sku = "DataZoneStandard"
+# capacity = 500

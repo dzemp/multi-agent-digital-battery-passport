@@ -25,8 +25,10 @@ from .state import fingerprint
 
 HOSTED_SOURCE = ROOT / "agents" / "hosted"
 EVALUATION = ROOT / "agents" / "evaluation" / "evaluate.py"
+PROMPT_SOURCE = data_plane.APP / "passport" / "prompts"
 HOSTED_FILES = ("main.py", "requirements.txt")
 CONTRACT_FILES = ("domain.py", "agent_contracts.py")
+PROMPT_FILES = ("supplier.md", "carbon.md", "issuance.md", "lifecycle.md", "watch.md")
 PACKAGE_INIT = b'"""Passport contracts copied into the hosted agent package by python -m dbp_mvp deploy."""\n'
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 PROTOCOLS = {"supplier": ("responses", "openai/responses"), "lifecycle": ("invocations", "invocations")}
@@ -70,8 +72,9 @@ def evaluation_module():
     return module
 
 
-def agent_name(role):
-    return f"dbp-{role}"
+def agent_name(role, evaluation=False):
+    """dbp-<role>; the hosted agents' evaluation copies, which call only the evaluation app, add -eval."""
+    return f"dbp-{role}" + ("-eval" if evaluation else "")
 
 
 def project_endpoint(outputs):
@@ -84,9 +87,10 @@ def project_endpoint(outputs):
     return endpoint
 
 
-def hosted_endpoint(endpoint, role):
+def hosted_endpoint(endpoint, role, evaluation=False):
     """The documented address of a hosted agent's protocol; the app checks it belongs to this project and agent."""
-    return f"{endpoint}/agents/{agent_name(role)}/endpoint/protocols/{PROTOCOLS[role][1]}?api-version=v1"
+    return (f"{endpoint}/agents/{agent_name(role, evaluation)}/endpoint/protocols/{PROTOCOLS[role][1]}"
+            "?api-version=v1")
 
 
 def package():
@@ -94,6 +98,7 @@ def package():
     files = {name: (HOSTED_SOURCE / name).read_bytes() for name in HOSTED_FILES}
     files["passport/__init__.py"] = PACKAGE_INIT
     files.update({f"passport/{name}": (data_plane.APP / "passport" / name).read_bytes() for name in CONTRACT_FILES})
+    files.update({f"passport/prompts/{name}": (PROMPT_SOURCE / name).read_bytes() for name in PROMPT_FILES})
     files = {name: content.replace(b"\r\n", b"\n") for name, content in files.items()}
     digest = hashlib.sha256()
     buffer = io.BytesIO()
@@ -184,9 +189,9 @@ def wait_active(project, name, version, sleep=time.sleep, clock=time.monotonic, 
 
 
 def ensure_hosted(project, models, role, environment, code, source_sha, sleep=time.sleep, clock=time.monotonic,
-                  out=print):
+                  out=print, evaluation=False):
     """Reuse the latest hosted version built from the same source and settings, or upload a new one."""
-    name = agent_name(role)
+    name = agent_name(role, evaluation)
     config_sha = fingerprint({"environment": environment, "protocol": PROTOCOLS[role][0], **HOSTED})
     latest = latest_version(project, name)
     metadata = _metadata(latest) if latest else {}
@@ -328,7 +333,10 @@ def grant_project(az, outputs):
 
 def app_config(endpoint, roles, agents):
     """DBP_FOUNDRY_CONFIG_B64 for the app: which agent version and address serves each role."""
-    config = {"project_endpoint": endpoint, "roles": {}}
+    decision_model = data_plane.app_module("decision_model")
+    config = {"project_endpoint": endpoint, "roles": {}, "decision": {
+        "deployment": decision_model.DEPLOYMENT, "model": decision_model.MODEL,
+        "version": decision_model.VERSION, "threshold": decision_model.DEFAULT_THRESHOLD}}
     for role, spec in roles.items():
         entry = {"kind": spec["kind"], "name": agents[role]["name"], "version": agents[role]["version"],
                  "model": spec["model"], "model_version": spec["version"]}

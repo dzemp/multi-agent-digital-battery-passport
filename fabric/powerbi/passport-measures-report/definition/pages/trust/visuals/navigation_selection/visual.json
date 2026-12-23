@@ -3,11 +3,11 @@
   "name": "navigation_selection",
   "position": {
     "x": 16,
-    "y": 502,
+    "y": 560,
     "width": 4,
     "height": 48,
-    "z": 25,
-    "tabOrder": 15
+    "z": 26,
+    "tabOrder": 16
   },
   "visual": {
     "visualType": "shape",

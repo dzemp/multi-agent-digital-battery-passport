@@ -42,7 +42,9 @@ class PackageTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
         names = [entry.filename for entry in entries]
         self.assertEqual(names, ["main.py", "passport/__init__.py", "passport/agent_contracts.py",
-                                 "passport/domain.py", "requirements.txt"])
+                                 "passport/domain.py", "passport/prompts/carbon.md", "passport/prompts/issuance.md",
+                                 "passport/prompts/lifecycle.md", "passport/prompts/supplier.md",
+                                 "passport/prompts/watch.md", "requirements.txt"])
         self.assertEqual({entry.date_time for entry in entries}, {foundry.ZIP_DATE})
         for entry in entries:
             self.assertTrue(stat.S_ISREG(entry.external_attr >> 16), entry.filename)
@@ -50,12 +52,27 @@ class PackageTests(unittest.TestCase):
     def test_line_endings_do_not_change_the_package_but_content_does(self):
         code, digest = foundry.package()
         with tempfile.TemporaryDirectory() as folder:
+            hosted_root, app_root = Path(folder) / "hosted", Path(folder) / "app"
             for name in foundry.HOSTED_FILES:
                 text = (foundry.HOSTED_SOURCE / name).read_bytes().replace(b"\r\n", b"\n")
-                (Path(folder) / name).write_bytes(text.replace(b"\n", b"\r\n"))
-            with mock.patch.object(foundry, "HOSTED_SOURCE", Path(folder)):
+                target = hosted_root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(text.replace(b"\n", b"\r\n"))
+            for name in foundry.CONTRACT_FILES:
+                target = app_root / "passport" / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                text = (foundry.data_plane.APP / "passport" / name).read_bytes().replace(b"\r\n", b"\n")
+                target.write_bytes(text.replace(b"\n", b"\r\n"))
+            prompt_root = app_root / "passport" / "prompts"
+            for name in foundry.PROMPT_FILES:
+                prompt_root.mkdir(parents=True, exist_ok=True)
+                text = (foundry.PROMPT_SOURCE / name).read_bytes().replace(b"\r\n", b"\n")
+                (prompt_root / name).write_bytes(text.replace(b"\n", b"\r\n"))
+            with (mock.patch.object(foundry, "HOSTED_SOURCE", hosted_root),
+                  mock.patch.object(foundry.data_plane, "APP", app_root),
+                  mock.patch.object(foundry, "PROMPT_SOURCE", prompt_root)):
                 self.assertEqual(foundry.package(), (code, digest))
-                with (Path(folder) / "main.py").open("ab") as source:
+                with (prompt_root / "supplier.md").open("ab") as source:
                     source.write(b"# changed\r\n")
                 self.assertNotEqual(foundry.package()[1], digest)
 

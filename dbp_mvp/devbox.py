@@ -2,6 +2,9 @@
 
 import secrets
 import string
+import subprocess
+import sys
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from . import MvpError
@@ -13,6 +16,9 @@ ARM = "https://management.azure.com"
 JIT_API = "2020-01-01"
 JIT_HOURS = 3
 SYMBOLS = "-_.!@#"
+IMDS = "http://169.254.169.254/metadata/instance/compute/resourceId?api-version=2021-02-01&format=text"
+RDP_SESSIONS = ("Get-NetTCPConnection -LocalPort 3389 -State Established -ErrorAction SilentlyContinue "
+                "| ForEach-Object RemoteAddress")
 
 
 def generate_password(length=20):
@@ -28,6 +34,38 @@ def generate_password(length=20):
 def vm_id(config):
     return (f"/subscriptions/{config.subscription_id}/resourceGroups/{config.names.resource_group}"
             f"/providers/Microsoft.Compute/virtualMachines/{config.names.vm}")
+
+
+def _instance_resource_id():
+    # Proxies are bypassed: the instance metadata address answers only from inside the VM.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(IMDS, headers={"Metadata": "true"})
+    with opener.open(request, timeout=1) as response:
+        return response.read().decode("utf-8").strip()
+
+
+def running_on(config, lookup=None):
+    """True when this command runs on the MVP's own developer VM, from Azure's instance metadata."""
+    try:
+        return ((lookup or _instance_resource_id)() or "").lower() == vm_id(config).lower()
+    except (OSError, ValueError):
+        return False
+
+
+def _connected_addresses():
+    if sys.platform != "win32":
+        raise OSError("Remote Desktop connections are read on Windows only.")
+    result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", RDP_SESSIONS],
+                            capture_output=True, text=True, timeout=30, check=True)
+    return result.stdout.split()
+
+
+def rdp_clients(lookup=None):
+    """Public addresses with an open RDP connection to this machine; None when they cannot be read."""
+    try:
+        return {address for address in (lookup or _connected_addresses)() if public_ipv4(address)}
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def power_state(az, config):

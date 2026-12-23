@@ -68,7 +68,7 @@ param holdAgeMinutes int = 60
 @minValue(1)
 param dailyTokenBudget int = 100000
 
-@description('Foundry model deployments; must cover every model named by the agent contracts. DataZoneStandard processes prompts within the Microsoft-defined data zone of the location (the EU data zone for swedencentral).')
+@description('Foundry model deployments, including Microsoft-Decision-1.1 for bounded agent actions. DataZoneStandard processes requests within the Microsoft-defined data zone of the location (the EU data zone for swedencentral).')
 param models array = [
   {
     name: 'gpt-6.1-sol'
@@ -84,6 +84,11 @@ param models array = [
     name: 'gpt-5.6-terra'
     model: { format: 'OpenAI', name: 'gpt-5.6-terra', version: '2026-07-09' }
     sku: { name: 'DataZoneStandard', capacity: 200 }
+  }
+  {
+    name: 'decision-1.1'
+    model: { format: 'Microsoft', name: 'Microsoft-Decision-1.1', version: '1' }
+    sku: { name: 'DataZoneStandard', capacity: 500 }
   }
 ]
 

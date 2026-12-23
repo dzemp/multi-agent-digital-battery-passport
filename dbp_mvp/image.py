@@ -1,6 +1,7 @@
 """The passport app container image: built by ACR Tasks from app/ into the MVP's own registry."""
 
 import re
+import sys
 from datetime import datetime, timezone
 
 from . import MvpError
@@ -8,6 +9,7 @@ from .config import ROOT
 
 APP = ROOT / "app"
 REPOSITORY = "passport-app"
+EVAL_REPOSITORY = "passport-eval"  # the throwaway evaluation app's image; never shares the passport app's repository
 TAG = re.compile(r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})")
 PATH = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*")
 
@@ -40,14 +42,22 @@ def check_image(image, login_server):
     return image
 
 
-def build(az, resource_group, registry_name, login_server, now=None):
-    """Delete previous app images, build app/ with ACR Tasks and return the full image name."""
+def build(az, resource_group, registry_name, login_server, now=None, repository=REPOSITORY):
+    """Delete the repository's previous images, build app/ with ACR Tasks and return the full image name."""
     problem = registry_problem(show_registry(az, resource_group, registry_name))
     if problem:
         raise MvpError(f"Image build refused: {problem}.")
     repositories = az("acr", "repository", "list", "--name", registry_name)
-    if REPOSITORY in repositories:
-        az("acr", "repository", "delete", "--name", registry_name, "--repository", REPOSITORY, "--yes")
+    if repository in repositories:
+        az("acr", "repository", "delete", "--name", registry_name, "--repository", repository, "--yes")
     tag = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
-    az.stream("acr", "build", "--registry", registry_name, "--image", f"{REPOSITORY}:{tag}", str(APP))
-    return check_image(f"{login_server.lower()}/{REPOSITORY}:{tag}", login_server)
+    arguments = ("acr", "build", "--registry", registry_name, "--image", f"{repository}:{tag}", str(APP))
+    if sys.stdout.isatty():
+        az.stream(*arguments)
+    else:
+        # Redirected output: the Windows Azure CLI cannot stream non-cp1252 build logs, so wait without them.
+        run = az(*arguments, "--no-logs") or {}
+        if run.get("status") != "Succeeded":
+            raise MvpError(f"ACR build {run.get('runId') or ''} ended as {run.get('status')}. Inspect it with "
+                           f"az acr task logs --registry {registry_name} --run-id <run ID>.")
+    return check_image(f"{login_server.lower()}/{repository}:{tag}", login_server)

@@ -3,16 +3,16 @@
 -- status_flow computes every measure with data/metrics.py; these views only select and label them.
 
 CREATE OR ALTER VIEW dbo.v_passport_status_current AS
-SELECT battery_id, model_id, plant_id, batch_id, chemistry, rated_kwh, eligibility, hold_reason, lifecycle_status,
-       committed_version, committed_utc, snapshot_state, footprint_per_kwh, footprint_verified, recycled_co_pct,
-       recycled_li_pct, recycled_ni_pct, successor_id, second_life_value_eur_illustrative, registry_status,
-       data_label, export_id, generated_utc,
+SELECT battery_id, series_id, model_id, plant_id, batch_id, chemistry, rated_kwh, eligibility, hold_reason,
+       lifecycle_status, committed_version, committed_utc, snapshot_state, footprint_per_kwh, footprint_verified,
+       recycled_co_pct, recycled_li_pct, recycled_ni_pct, successor_id, second_life_value_eur_illustrative,
+       registry_status, data_label, export_id, generated_utc,
        CASE WHEN COALESCE(committed_version, 0) > 0 THEN 1 ELSE 0 END AS is_issued
 FROM dbo.passport_status_current;
 GO
 
 CREATE OR ALTER VIEW dbo.v_lot_claim_status AS
-SELECT lot_id, supplier_id, material, claim_status, case_state, fields_complete, data_label, export_id,
+SELECT lot_id, series_id, supplier_id, material, claim_status, case_state, fields_complete, data_label, export_id,
        generated_utc
 FROM dbo.lot_claim_status_current;
 GO

@@ -164,7 +164,9 @@ def quota_shortfalls(models, usages, deployed):
     by_name = {(usage.get("name") or {}).get("value"): usage for usage in usages or []}
     errors, warnings = [], []
     for model in models:
-        key = f"OpenAI.{model['sku']}.{model['name']}"
+        # Azure reports quota for non-OpenAI formats (such as Microsoft) under the AIServices prefix.
+        prefix = "OpenAI" if model.get("format", "OpenAI") == "OpenAI" else "AIServices"
+        key = f"{prefix}.{model['sku']}.{model.get('model_name', model['name'])}"
         usage = by_name.get(key)
         if usage is None:
             warnings.append(f"no quota entry {key}; the deployment will show whether the model is available")

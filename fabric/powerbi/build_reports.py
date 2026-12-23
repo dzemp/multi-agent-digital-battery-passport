@@ -503,6 +503,27 @@ def cso_pages():
            "Its contracts, costs, cash flows and scenarios are entirely fictional and never blended with this export.",
            21, INK, WHITE)
     pages.append(p)
+    p = Page("series", "Series comparison", "Compare production series, not one story.",
+             "Each production series draws its own data quality, so publication, holds and blocks differ between "
+             "series. The main series is one of them.",
+             "INTERPRETATION  |  Series are synthetic and vary by design. Compare their mix of holds and blocks, "
+             "not their absolute size.")
+    p.kpi(0, PS, "Series in export", "Production series", "Series with batteries in the export", "3")
+    p.kpi(1, PS, "Produced batteries", "Produced batteries", "All series, successors excluded", "40")
+    p.kpi(2, PS, "Held display", "Held, unpublished", "Human review or evidence is still needed", "6", CORAL)
+    p.kpi(3, PS, "Blocked display", "Blocked, unpublished", "Cannot advance under current rules", "3", CORAL)
+    p.chart("series_outcomes", (256, 360, 650, 386), "How does each series end up?", PS, "series_id",
+            ["Published batteries (status rows)", "Held batteries", "Blocked batteries"],
+            [["SERIES-MAIN", 2, 3, 0], ["SERIES-MAIN-A7", 16, 3, 4], ["SERIES-MAIN-B2", 12, 1, 2]],
+            detail="Original batteries per series. Successor passports are excluded.")
+    p.table("series_table", (926, 360, 642, 386), "Series at a glance",
+            [column(PS, "series_id"), measure(PS, "Produced batteries"),
+             measure(PS, "Published batteries (status rows)"), measure(PS, "Held batteries"),
+             measure(PS, "Blocked batteries")],
+            [["SERIES-MAIN", "5", "2", "3", "0"], ["SERIES-MAIN-A7", "23", "16", "3", "4"]],
+            ["Series", "Produced", "Published", "Held", "Blocked"],
+            "Open compliance cases per series are in the lot claims (series_id column).")
+    pages.append(p)
     p = Page("trust", "Trust and gaps", "Know what the report can prove.",
              "Trace figures to the export, preserve human decision boundaries, and keep unavailable evidence visibly "
              "unavailable.",
@@ -720,7 +741,7 @@ def main():
         write_preview(ROOT / "output" / "executive-reports" / "index.html", cso, cfo,
                       {"ink": INK, "muted": MUTED, "line": LINE, "page": PAPER, "white": WHITE,
                        "dataColors": PALETTE})
-    print("Built six CSO pages and six CFO pages. The finance project embeds only synthetic data.")
+    print("Built seven CSO pages and six CFO pages. The finance project embeds only synthetic data.")
 
 
 if __name__ == "__main__":

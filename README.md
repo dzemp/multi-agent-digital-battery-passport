@@ -12,7 +12,7 @@ The four-act story follows five batteries from synthetic supplier evidence throu
 
 The scenario demonstrates signed-message validation, role-based views, an independent arithmetic check, and audit evidence. It does not establish real supplier due diligence, regulatory compliance, model quality, or behavior in an Azure tenant. The [scenario walkthrough](docs/scenario-walkthrough.md) explains the steps, decisions, and evidence.
 
-The scenario data also includes original equipment manufacturer (OEM) service readings, warranty terms, and service and recall campaigns. In the default deployed setup, these records pass through Fabric ingest, Bronze, Silver, and Gold before the app imports them. An OEM's fleet role and imported pack membership determine access; the current holder is a filter, not an entitlement. Warranty flags prompt a service review, not a coverage decision. See [starting MAIN, SCALE1, and SCALE2](docs/scenario-walkthrough.md#starting-main-scale1-and-scale2).
+The scenario data also includes original equipment manufacturer (OEM) service readings, warranty terms, and service and recall campaigns. In the default deployed setup, these records pass through Fabric ingest, Bronze, Silver, and Gold before the app imports them. An OEM's fleet role and imported pack membership determine access; the current holder is a filter, not an entitlement. Warranty flags prompt a service review, not a coverage decision. See [running MAIN and additional series](docs/scenario-walkthrough.md#5-run-main-and-additional-series).
 
 ## What it deploys
 
@@ -29,7 +29,7 @@ flowchart LR
         DTS["Durable Task Scheduler<br/>event workflows"]
         SQL[("Azure SQL<br/>ledger tables")]
         BLOB[("Blob storage<br/>evidence, snapshots, digests")]
-        AI["Foundry project<br/>3 models, 5 agents"]
+        AI["Foundry project<br/>3 language models, Decision-1.1,<br/>5 agents"]
         MON["Application Insights<br/>4 workbooks"]
     end
     FAB["Microsoft Fabric F2<br/>lakehouses, pipelines"]
@@ -87,6 +87,7 @@ Use `python -m dbp_mvp --help` for the command list. For operational commands an
 
 ```text
 README.md                  this file
+CHANGELOG.md               notable changes and enhancements
 LICENSE  SECURITY.md  CONTRIBUTING.md
 ci/github-workflows/       CI workflow, ready to move to .github/workflows/
 config/mvp.example.toml    the single settings file (copy to config/mvp.toml, which Git ignores)
@@ -117,6 +118,7 @@ output/                    local state and evidence registers (created at run ti
 
 ## Contributing, security, and license
 
+- Notable changes are listed in [CHANGELOG.md](CHANGELOG.md).
 - Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 - Licensed under the [MIT License](LICENSE).

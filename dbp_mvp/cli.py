@@ -23,7 +23,8 @@ def _parser():
     parser.add_argument("--config", default=str(CONFIG), help="settings file (default: config/mvp.toml)")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    setup = commands.add_parser("bootstrap", help="stage A on your laptop: Azure resources and the developer VM")
+    setup = commands.add_parser("bootstrap", help="stage A on your laptop (or the existing developer VM): Azure "
+                                                  "resources and the developer VM")
     setup.add_argument("--from", dest="start", choices=bootstrap.ORDER, help="repeat this phase and later ones")
     setup.add_argument("--what-if", action="store_true", help="preview the infrastructure changes only")
     setup.add_argument("--yes", action="store_true", help="skip the deployment confirmation")
@@ -47,6 +48,9 @@ def _parser():
     ledger.add_argument("action", choices=("anchor", "verify"),
                         help="anchor: store a new digest and verify; verify: check against the stored digests")
 
+    db = commands.add_parser("db", help="maintain the existing passport SQL database (on the developer VM)")
+    db.add_argument("action", choices=("read-indexes",), help="add missing read indexes without changing data")
+
     data = commands.add_parser("data", help="the passport data (on the developer VM)")
     data.add_argument("action", choices=("reset", "clean"),
                       help="reset: replace SQL and reseed; clean: clear generated data across the app and Fabric, "
@@ -64,8 +68,18 @@ def _parser():
                           help="evaluation: runs of every case with --apply (default 1)")
     scenario.add_argument("--assignment", choices=("role_fit", "compact_all", "frontier_all"),
                           help="evaluation: restrict the billable comparison to one assignment")
+    scenario.add_argument("--export-datasets", action="store_true",
+                          help="evaluation: export role-specific training and held-out JSONL datasets locally")
     scenario.add_argument("--shield", action="store_true",
                           help="evaluation with --apply: screen the Prompt Shields probes instead of the models")
+    scenario.add_argument("--hosted", action="store_true",
+                          help="evaluation with --apply: run the hosted agents' held-out cases on evaluation copies "
+                               "of the deployed hosted agents and a throwaway in-memory app")
+    scenario.add_argument("--keep-app", action="store_true",
+                          help="evaluation with --hosted: keep the throwaway evaluation app after the run")
+    scenario.add_argument("--security", action="store_true",
+                          help="evaluation with --apply: run the security catalog's attacks against the role-fit "
+                               "prompts, or with --hosted against the hosted agents (billable)")
 
     play = commands.add_parser("run", help="the passport scenario: its acts on the deployed app (developer VM), or "
                                            "a local run with a scripted double (not AI)")
@@ -95,6 +109,8 @@ def _parser():
                       help="supply: build production data; aftersales: build and import MAIN service/recall data; "
                            "status: rebuild reporting tables")
     flow.add_argument("--new-build", action="store_true", help="supply: prepare a new build of the synthetic series")
+    flow.add_argument("--tag", help="supply: build this tagged series in Fabric (one already played with run --tag), "
+                                    "for example to bring a series played before Fabric into the reports")
     flow.add_argument("--export-id", help="status: rebuild from this export (default: the newest)")
 
     report = commands.add_parser("report", help="the app's passport status in Fabric (on the developer VM)")
@@ -129,7 +145,8 @@ def _parser():
 
 def _status(config, az, state, out=print):
     out(f"Environment {config.prefix} in {config.location} (subscription {config.subscription_id})")
-    out("  Phases recorded on this machine (stage A runs on the laptop, stage B on the developer VM):")
+    out("  Phases recorded on this machine (stage A runs on the laptop or the developer VM, stage B on the "
+        "developer VM):")
     phases = state.data.get("phases", {})
     for phase in bootstrap.ORDER + deploy.ORDER:
         entry = phases.get(phase)
@@ -169,12 +186,22 @@ def _check_run(args):
 
 
 def _scenario(args, config, az, state):
-    if args.name == "evaluation":
+    if args.name == "evaluation" and args.hosted:
+        if not config.scenarios.get("evaluation"):
+            raise MvpError("The hosted evaluation makes billable model calls. Set evaluation = true under "
+                           "[scenarios] in config/mvp.toml first.")
+        deploy.hosted_evaluation(config, az, repeats=args.repeats or 1, keep_app=args.keep_app,
+                                 security=args.security)
+    elif args.name == "evaluation":
         options = {"apply": args.apply, "repeats": args.repeats or 1}
         if args.assignment is not None:
             options["assignment"] = args.assignment
+        if args.export_datasets:
+            options["export_datasets"] = True
         if args.shield:
             options["shield"] = True
+        if args.security:
+            options["security"] = True
         deploy.evaluation(config, az, **options)
     else:
         deploy.credential_negatives(config, az, state, apply=args.apply)
@@ -199,6 +226,18 @@ def main(argv=None):
             if args.shield and (args.name != "evaluation" or not args.apply or args.assignment or args.repeats):
                 raise MvpError("--shield belongs to scenario evaluation with --apply, without --assignment or "
                                "--repeats.")
+            if args.export_datasets and (args.name != "evaluation" or args.apply or args.shield or
+                                         args.assignment is not None or args.repeats is not None):
+                raise MvpError("--export-datasets belongs to scenario evaluation without --apply, --shield, "
+                               "--assignment or --repeats.")
+            if (args.hosted or args.keep_app) and (args.name != "evaluation" or not args.apply or args.shield or
+                                                   args.assignment is not None or not args.hosted):
+                raise MvpError("--hosted belongs to scenario evaluation with --apply, without --shield or "
+                               "--assignment; --keep-app needs --hosted.")
+            if args.security and (args.name != "evaluation" or not args.apply or args.shield or
+                                  args.assignment is not None or args.repeats is not None):
+                raise MvpError("--security belongs to scenario evaluation with --apply, without --shield, "
+                               "--assignment or --repeats.")
             if not args.apply:
                 _scenario(args, None, None, None)
                 return 0
@@ -209,6 +248,12 @@ def main(argv=None):
             deploy.app_prices(config, az)
             return 0
         state = State()
+        if (args.command == "teardown" or (args.command == "vm" and args.action == "stop")) \
+                and devbox.running_on(config):
+            command, effect = (("teardown", "delete") if args.command == "teardown" else ("vm stop", "shut down"))
+            raise MvpError(f"This is the developer VM {config.names.vm}: {command} would {effect} the machine "
+                           "running it and end this session. Run it on another machine with the same "
+                           "config/mvp.toml, or stop the VM in the Azure portal.")
         if args.command == "bootstrap":
             bootstrap.run(config, az, state, start=args.start, what_if=args.what_if, yes=args.yes)
         elif args.command == "deploy":
@@ -217,6 +262,8 @@ def main(argv=None):
             deploy.app_redeploy(config, az, state)
         elif args.command == "ledger":
             deploy.ledger(config, az, args.action)
+        elif args.command == "db":
+            deploy.db_read_indexes(config, az, state)
         elif args.command == "data":
             if args.action == "clean":
                 deploy.data_clean(config, az, state, yes=args.yes)
@@ -230,7 +277,8 @@ def main(argv=None):
         elif args.command == "fabric" and args.action == "check":
             deploy.fabric_check(config, az, state)
         elif args.command == "fabric":
-            deploy.fabric_run(config, az, state, args.flow, new_build=args.new_build, export_id=args.export_id)
+            deploy.fabric_run(config, az, state, args.flow, new_build=args.new_build, export_id=args.export_id,
+                              tag=args.tag)
         elif args.command == "report":
             deploy.report_publish(config, az, state)
         elif args.command == "roles":
@@ -256,6 +304,9 @@ def main(argv=None):
                   "no build or data reset is performed.", file=sys.stderr)
         elif args.command == "app":
             print("\nInterrupted. Rerun app redeploy to build and deploy a fresh image; no data reset is performed.",
+                  file=sys.stderr)
+        elif args.command == "db":
+            print("\nInterrupted. Rerun db read-indexes to install any missing indexes; do not reset the database.",
                   file=sys.stderr)
         else:
             print("\nInterrupted. Rerun the same command to continue; finished phases are skipped.", file=sys.stderr)

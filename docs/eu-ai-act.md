@@ -129,11 +129,11 @@ Art. 50(2) addresses machine-readable marking and detection of synthetic content
 
 ### 4.1 What is marked
 
-Marked: every agent `reason`, and Watch's `policy_title` and `policy_text`. Not marked, because they are not AI text that informs people: actions, evidence IDs, codes, and passport values, versions, carbon figures and reports, which deterministic code produces. Failed activations store an error, not an agent answer, but a validation error can quote up to 400 characters of the rejected model output without a mark (see [section 7](#7-known-gaps)). Public passport pages show no agent text.
+Marked: every language-model `reason`, and Watch's `policy_title` and `policy_text`. Carbon and Issuance reasons, plus fixed deferral reasons for Lifecycle and Supplier, are written by the app after a Decision-1.1 action; they receive provenance as algorithmic text, not AI-generated prose. Actions, evidence IDs, codes, and passport values, versions, carbon figures and reports are not text and are not marked. Failed activations store an error, not an agent answer, but a validation error can quote up to 400 characters of the rejected model output without a mark (see [section 7](#7-known-gaps)). Public passport pages show no agent text.
 
 ### 4.2 Provenance record
 
-`AgentService.finish` writes one row per agent text field to the append-only ledger table `dbp.AiContentProvenance`, in the same transaction as the text ([`provenance.py`](../app/passport/provenance.py)). Each row holds a `provenance_id` (`PV-` and 61 hex characters); the task, role, field, and storage locations; `ai_generated` and the IPTC digital source type (`trainedAlgorithmicMedia` for models, `algorithmicMedia` for the scripted runner, which is not AI); agent, model, version, and hosting; and the SHA-256 and length of the normalized text. It names no people. Reviews, policy candidates, and the active policy link to their text's `provenance_id` and record whether a person or AI wrote it.
+`AgentService.finish` writes one row per agent text field to the append-only ledger table `dbp.AiContentProvenance`, in the same transaction as the text ([`provenance.py`](../app/passport/provenance.py)). Each row holds a `provenance_id` (`PV-` and 61 hex characters); the task, role, field, and storage locations; `ai_generated` and the IPTC digital source type (`trainedAlgorithmicMedia` for model-written text, `algorithmicMedia` for app-authored templates and the scripted runner); agent, model, version, and hosting; and the SHA-256 and length of the normalized text. It names no people. Reviews, policy candidates, and the active policy link to their text's `provenance_id` and record whether a person, model or deterministic application logic wrote it.
 
 ### 4.3 Marks on every surface
 
@@ -175,17 +175,17 @@ Microsoft's [Content provenance](https://learn.microsoft.com/en-us/azure/foundry
 
 ## 5. Model register and change review
 
-The default assignments are pinned in [`agent_contracts.py`](../app/passport/agent_contracts.py). Confirm deployed versions and regional availability in the target environment.
+The default language-model assignments are pinned in [`agent_contracts.py`](../app/passport/agent_contracts.py); the decision model is pinned in [`decision_model.py`](../app/passport/decision_model.py). Confirm deployed versions and regional availability in the target environment.
 
-| Role | Model | Pinned version |
-|---|---|---|
-| Supplier (hosted) | `gpt-6.1-sol` | `2026-09-29` |
-| Carbon (prompt) | `gpt-5.6-luna` | `2026-07-09` |
-| Issuance (prompt) | `gpt-5.6-luna` | `2026-07-09` |
-| Lifecycle (hosted) | `gpt-5.6-luna` | `2026-07-09` |
-| Watch (prompt) | `gpt-5.6-terra` | `2026-07-09` |
+| Role | Language model | Pinned version | Decision model |
+|---|---|---|---|
+| Supplier (hosted) | `gpt-6.1-sol` | `2026-09-29` | `Microsoft-Decision-1.1` v`1` verifies the action |
+| Carbon (prompt) | `gpt-5.6-luna` (evaluation only) | `2026-07-09` | `Microsoft-Decision-1.1` v`1` selects the action |
+| Issuance (prompt) | `gpt-5.6-luna` (evaluation only) | `2026-07-09` | `Microsoft-Decision-1.1` v`1` selects the action |
+| Lifecycle (hosted) | `gpt-5.6-luna` | `2026-07-09` | `Microsoft-Decision-1.1` v`1` must agree |
+| Watch (prompt) | `gpt-5.6-terra` | `2026-07-09` | none |
 
-Before changing a model, review its deployment terms, task fit, and effect on the intended purpose and classification. Run `python -m dbp_mvp scenario evaluation --apply` and retain the results with the model register. An evaluation through temporary prompt agents does not establish hosted-agent transport compatibility; validate that path separately. Keep the application gates and human decision rights unchanged unless the design is explicitly reassessed.
+Before changing a model, review its deployment terms, task fit, and effect on the intended purpose and classification. Run `python -m dbp_mvp scenario evaluation --apply` and retain the results with the model register. An evaluation through temporary prompt agents does not establish hosted-agent transport compatibility; validate that path with `python -m dbp_mvp scenario evaluation --apply --hosted`. A Decision-1.1 change also needs the comparison in [agents and process, section 3.7](agents-and-process.md#37-worked-example-a-decision-model-next-to-the-language-models) rerun. Keep the application gates and human decision rights unchanged unless the design is explicitly reassessed.
 
 ## 6. AI literacy (Art. 4)
 

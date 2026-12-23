@@ -1,5 +1,5 @@
 """The supply and status flows over a lakehouse-like store: ingest files -> bronze -> silver -> gold package, and the
-app's report export v2 -> reporting tables and the measure tables of data/metrics.py.
+app's report export v3 -> reporting tables and the measure tables of data/metrics.py.
 
 Standard library only. The Fabric notebooks embed this text after rules.py and deliveries.py, with data/metrics.py,
 and pass a Spark-backed store; the simulator and the tests pass FolderStore. Both run exactly these functions.
@@ -16,7 +16,8 @@ from .rules import build_package, build_suffix, canonical, derive, digest, ident
 from .rules import merge_records, resolve
 
 # The app's report rows (passport.domain.report_row and lot_claim_row), in order; a test ties them together.
-STATUS_TYPES = (("battery_id", "string"), ("model_id", "string"), ("plant_id", "string"), ("batch_id", "string"),
+STATUS_TYPES = (("battery_id", "string"), ("series_id", "string"), ("model_id", "string"), ("plant_id", "string"),
+                ("batch_id", "string"),
                 ("chemistry", "string"), ("rated_kwh", "double"), ("eligibility", "string"),
                 ("hold_reason", "string"), ("lifecycle_status", "string"), ("committed_version", "long"),
                 ("committed_utc", "string"), ("snapshot_state", "string"), ("footprint_per_kwh", "double"),
@@ -25,7 +26,7 @@ STATUS_TYPES = (("battery_id", "string"), ("model_id", "string"), ("plant_id", "
                 ("second_life_value_eur_illustrative", "double"), ("registry_status", "string"),
                 ("data_label", "string"))
 STATUS_COLUMNS = tuple(name for name, _ in STATUS_TYPES)
-LOT_CLAIM_TYPES = (("lot_id", "string"), ("supplier_id", "string"), ("material", "string"),
+LOT_CLAIM_TYPES = (("lot_id", "string"), ("series_id", "string"), ("supplier_id", "string"), ("material", "string"),
                    ("claim_status", "string"), ("case_state", "string"), ("fields_complete", "long"),
                    ("data_label", "string"))
 LOT_CLAIM_COLUMNS = tuple(name for name, _ in LOT_CLAIM_TYPES)
@@ -103,7 +104,7 @@ TABLES = {
 EXPORT_ID = re.compile(r"EXP-[0-9]{8}T[0-9]{6}Z")
 EXPORT_FILE = "passport_status.jsonl"
 LOT_CLAIMS_FILE = "lot_claims.jsonl"
-EXPORT_SCHEMA = "2"
+EXPORT_SCHEMA = "3"
 EXPORT_KEYS = {"schema_version", "export_id", "generated_utc", "columns", "lot_claim_columns", "files", "data_label"}
 EXPORT_PARTS = ((EXPORT_FILE, STATUS_COLUMNS), (LOT_CLAIMS_FILE, LOT_CLAIM_COLUMNS))
 
@@ -392,7 +393,7 @@ def _jsonl(rows, columns, what):
 
 
 def make_export(rows, lot_claims, export_id, generated_utc):
-    """The app's report export v2 as Files/exports/<export_id>/: passport_status.jsonl, lot_claims.jsonl, then
+    """The app's report export v3 as Files/exports/<export_id>/: passport_status.jsonl, lot_claims.jsonl, then
     manifest.json with both files' hashes and counts."""
     if not isinstance(export_id, str) or not EXPORT_ID.fullmatch(export_id):
         raise ValueError(f"Invalid export ID: {export_id!r}")
@@ -461,8 +462,12 @@ def _packaged_batteries(store):
 
 
 def _with_history(store, table, export_id, stamped):
-    """Replace the export's rows in a history table: a replayed export ID changes nothing."""
-    history = [row for row in store.read_table("reporting", table) if row["export_id"] != export_id] + stamped
+    """Replace the export's rows in a history table: a replayed export ID changes nothing. Rows of an earlier
+    export schema get the current columns, with None where a column did not exist yet (series_id before v3)."""
+    columns = [name for name, _ in TABLES["reporting"][table]]
+    kept = [{name: row.get(name) for name in columns} for row in store.read_table("reporting", table)
+            if row["export_id"] != export_id]
+    history = kept + stamped
     history.sort(key=lambda r: (r["generated_utc"], r["export_id"], canonical(r)))
     store.replace_rows("reporting", table, history)
     return history
@@ -493,7 +498,7 @@ def measure_tables(rows, lot_claims, stamp, not_in_export=0):
 
 
 def reporting_measures(store, export_id):
-    """Load an export v2 into the history (once per export ID), make the newest export the current status and
+    """Load an export v3 into the history (once per export ID), make the newest export the current status and
     compute the measure tables from it with data/metrics.py, the app's own measure definitions."""
     folder = f"exports/{export_id}"
     files = {name: store.read_file("reporting", f"{folder}/{name}")

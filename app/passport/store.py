@@ -10,6 +10,9 @@ import copy
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from time import perf_counter
+
+from .perf import read_timing, record_query
 
 S, N, F, T = "s", "i", "f", "t"  # string, integer, decimal, UTC time
 
@@ -158,11 +161,32 @@ def check_row(table, row):
         raise StoreError(f"{table}: unknown columns {sorted(unknown)}")
 
 
+def select_options(table, columns, order_by, limit, where):
+    _, keys, types = TABLES[table]
+    columns = tuple(types if columns is None else columns)
+    order = tuple(dict.fromkeys((*order_by, *keys)))
+    check_row(table, set(columns) | set(order) | where.keys())
+    if not columns or len(set(columns)) != len(columns):
+        raise StoreError(f"{table}: select needs distinct columns")
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise StoreError(f"{table}: select needs a nonnegative integer limit")
+    return columns, order, types
+
+
+def empty_select(limit, where):
+    # SQL equality/IN cannot match NULL. Null tests are not part of this API.
+    return limit == 0 or any(v is None or isinstance(v, (tuple, list, set, frozenset)) and
+                             not any(item is not None for item in v) for v in where.values())
+
+
 class MemoryTx:
-    def __init__(self, tables, counters):
+    def __init__(self, tables, counters, readonly=False):
         self.tables, self.counters = tables, counters
+        self.readonly = readonly
 
     def insert(self, table, row):
+        if self.readonly:
+            raise StoreError("Cannot insert through a read transaction")
         check_row(table, row)
         row = dict(row)
         if table in IDENTITY:
@@ -176,14 +200,27 @@ class MemoryTx:
 
     def get(self, table, *key):
         check_key(table, key)
+        start = perf_counter()
         row = self.tables[table].get(tuple(key))
+        record_query(start)
         return dict(row) if row else None
 
-    def select(self, table, **where):
-        rows = [dict(r) for r in self.tables[table].values() if all(r.get(k) == v for k, v in where.items())]
-        return sorted(rows, key=lambda r: key_of(table, r))
+    def select(self, table, *, columns=None, limit=None, order_by=(), descending=False, **where):
+        columns, order, _ = select_options(table, columns, order_by, limit, where)
+        if empty_select(limit, where):
+            return []
+        start = perf_counter()
+        groups = {k: frozenset(v) - {None} if isinstance(v, (tuple, list, set, frozenset)) else (v,)
+                  for k, v in where.items()}
+        rows = (r for r in self.tables[table].values() if all(r[k] in values for k, values in groups.items()))
+        ordered = sorted(rows, key=lambda r: tuple((r[k] is not None, r[k]) for k in order), reverse=descending)
+        result = [{c: r[c] for c in columns} for r in ordered[:limit]]
+        record_query(start)
+        return result
 
     def update(self, table, row, expected_row_version):
+        if self.readonly:
+            raise StoreError("Cannot update through a read transaction")
         mode = TABLES[table][0]
         if mode != "updatable":
             raise StoreError(f"{table} is {mode}; updates are not allowed")
@@ -222,9 +259,12 @@ class MemoryStore:
 
     @contextmanager
     def read(self):
-        """Read-only view. Changes made through it are thrown away."""
+        """A consistent view without copying rows or holding the write lock during rendering."""
         with self._lock:
-            yield MemoryTx(copy.deepcopy(self._tables), dict(self._counters))
+            tx = MemoryTx(self._tables, self._counters, readonly=True)
+        if timing := read_timing.get():
+            timing.reads += 1
+        yield tx
 
     def ping(self):
         return True
@@ -240,19 +280,24 @@ class MemoryStore:
                 lease = item["lease_until"]
                 expired = item["status"] == "processing" and lease and parse_utc(lease) < now
                 if item["status"] == "pending" or expired:
-                    item.update(status="processing", attempts=item["attempts"] + 1,
-                                lease_until=format_utc(now + timedelta(seconds=lease_seconds)))
-                    return dict(item)
+                    claimed = {**item, "status": "processing", "attempts": item["attempts"] + 1,
+                               "lease_until": format_utc(now + timedelta(seconds=lease_seconds))}
+                    self._replace_outbox(_key, claimed)
+                    return dict(claimed)
         return None
 
     def finish_outbox(self, outbox_id, error=None):
         with self._lock:
             item = self._tables["Outbox"][(outbox_id,)]
             if error is None:
-                item.update(status="done", done_utc=format_utc(datetime.now(timezone.utc)), last_error=None)
+                changes = {"status": "done", "done_utc": format_utc(datetime.now(timezone.utc)), "last_error": None}
             else:
-                item.update(status="failed" if item["attempts"] >= MAX_ATTEMPTS else "pending",
-                            last_error=str(error)[:1000], lease_until=None)
+                changes = {"status": "failed" if item["attempts"] >= MAX_ATTEMPTS else "pending",
+                           "last_error": str(error)[:1000], "lease_until": None}
+            self._replace_outbox((outbox_id,), {**item, **changes})
+
+    def _replace_outbox(self, key, row):
+        self._tables = {**self._tables, "Outbox": {**self._tables["Outbox"], key: row}}
 
 
 def format_utc(dt):

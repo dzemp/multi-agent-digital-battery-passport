@@ -396,10 +396,9 @@ class LifecycleCommands:
                               for r in tx.select("PassportLinks", battery_id=battery_id)]}
 
     def lifecycle_events(self, battery_id=None, result=None):
+        filters = {k: v for k, v in (("battery_id", battery_id), ("result", result)) if v is not None}
         with self.store.read() as tx:
-            rows = tx.select("LifecycleEvents")
-        return [r for r in rows if (battery_id is None or r["battery_id"] == battery_id)
-                and (result is None or r["result"] == result)]
+            return tx.select("LifecycleEvents", **filters)
 
     def quarantined_events(self):
         return self.lifecycle_events(result="quarantined")

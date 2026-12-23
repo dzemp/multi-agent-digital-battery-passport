@@ -73,7 +73,7 @@
       {% endfor %}</ul>
       {% else %}<p class="muted small">No evidence was supplied to this task.</p>{% endif %}
       {% endif %}
-      {% if step.reason %}<p class="reasoning"{% if step.reason_ai %} data-ai-generated="true" data-provenance-id="{{ step.provenance_id }}"{% endif %}><span class="muted">Agent reasoning{% if step.reason_ai %} <span class="pill ai">AI-generated</span>{% endif %}:</span> {{ step.reason }}</p>{% endif %}
+      {% if step.reason %}<p class="reasoning"{% if step.reason_ai %} data-ai-generated="true" data-provenance-id="{{ step.provenance_id }}"{% endif %}><span class="muted">{{ step.reason_source }}{% if step.reason_ai %} <span class="pill ai">AI-generated</span>{% endif %}:</span> {{ step.reason }}</p>{% endif %}
       {% if step.app_message %}<p class="reasoning"><span class="muted">Application message:</span> {{ step.app_message }}</p>{% endif %}
       <div class="metrics">
         <div><p class="k">Model</p><p class="v">{{ step.model }}{% if step.model_version %} ({{ step.model_version }}){% endif %}</p></div>

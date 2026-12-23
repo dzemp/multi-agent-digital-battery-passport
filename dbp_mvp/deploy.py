@@ -33,6 +33,7 @@ from .state import files_fingerprint, fingerprint
 
 ORDER = ("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8")
 TEMPLATE = INFRA / "modules" / "app.bicep"
+EVAL_TEMPLATE = INFRA / "modules" / "eval-app.bicep"
 RENEW_DAYS = 7
 REQUIRED = ("agentsSubnetId", "appIdentityClientId", "appIdentityName", "appParameters", "appStorageName",
             "appStorageUrl", "applicationInsightsAppId", "databaseName", "digestStorageName", "digestStorageUrl",
@@ -145,7 +146,8 @@ def _registration(config, az, state, session, outputs, runtime, out):
 def _database(config, state, outputs, runtime, out):
     """B2. Ledger tables, the app identity's database user and a first anchored ledger digest."""
     grants = data_plane.grant_script(outputs["appIdentityName"], outputs["appIdentityClientId"])
-    scripts = hashlib.sha256(data_plane.SCHEMA.read_bytes() + b"\0" + grants.encode("utf-8")).hexdigest()
+    scripts = hashlib.sha256(b"\0".join((data_plane.SCHEMA.read_bytes(), grants.encode("utf-8"),
+                                        data_plane.READ_INDEXES.read_bytes()))).hexdigest()
     phase_fingerprint = fingerprint({"scripts": scripts, **{key: outputs[key] for key in (
         "sqlServerFqdn", "databaseName", "appIdentityName", "appIdentityClientId", "digestStorageUrl")}})
     if state.done("B2", phase_fingerprint):
@@ -288,6 +290,19 @@ def app_redeploy(config, az, state, runtime=None, out=print):
     out(f"App-only redeploy complete: {image}\n  https://{app['fqdn']}\n"
         "  No deployment phases, data reset, import or reporting refresh were run.")
     return {"image": image, "revision": revision, "appUrl": f"https://{app['fqdn']}"}
+
+
+def db_read_indexes(config, az, state, runtime=None, out=print):
+    """Apply only the optional nonclustered indexes to the existing SQL Database."""
+    runtime = runtime or Runtime()
+    outputs = _command(config, az, state)
+    with stage(f"Installing read indexes on {outputs['databaseName']} (existing schema version 4)"):
+        connection = runtime.connect(outputs, runtime.sleep, out)
+        try:
+            data_plane.apply_read_indexes(connection)
+        finally:
+            connection.close()
+    out("Read indexes are ready. No records, schema version, or grants were changed.")
 
 
 def app_prices(config, az, runtime=None, out=print):
@@ -828,13 +843,24 @@ def fabric_check(config, az, state, runtime=None, out=print):
     return supply.check(config, az, outputs, runtime.fabric_send, runtime.sleep, out)
 
 
-def fabric_run(config, az, state, flow, new_build=False, export_id=None, runtime=None, out=print):
-    """Run the requested supply, aftersales or status pipeline, resuming and pausing capacity around it."""
+def fabric_run(config, az, state, flow, new_build=False, export_id=None, runtime=None, out=print, tag=None):
+    """Run the requested supply, aftersales or status pipeline, resuming and pausing capacity around it. With a tag,
+    supply builds that already played series in Fabric so its batteries can be published to the reports."""
     runtime = runtime or Runtime()
     if flow != "status" and export_id:
         raise MvpError("--export-id belongs to fabric run status.")
     if flow != "supply" and new_build:
         raise MvpError("--new-build belongs to fabric run supply.")
+    if flow != "supply" and tag:
+        raise MvpError("--tag belongs to fabric run supply.")
+    if tag:
+        if new_build:
+            raise MvpError("--new-build belongs to the main series; a tagged series keeps its one build.")
+        saved = simulator.load_state(runtime.output, tag)
+        if not saved:
+            raise MvpError(f"Series {tag} is not prepared on this machine. Play it first with "
+                           f"python -m dbp_mvp run prepare --tag {tag}.")
+        config = dataclasses.replace(config, extra_batteries=saved["batteries"])
     outputs = _command(config, az, state)
     supply.capacity(config, outputs)
     if flow == "aftersales":
@@ -851,10 +877,14 @@ def fabric_run(config, az, state, flow, new_build=False, export_id=None, runtime
             + ("." if result["views"] else "; the views or the semantic model need another run (see above)."))
         return result
     result = supply.run_supply(config, az, outputs, new_build=new_build, send=runtime.fabric_send,
-                               sleep=runtime.sleep, output=runtime.output, out=out)
+                               sleep=runtime.sleep, output=runtime.output, out=out, tag=tag)
     if result["package_source"] != "fabric":
         raise MvpError(f"Fabric did not provide the package of {result['build_id']}: {result['reason']}. The local "
-                       "package is ready; python -m dbp_mvp deploy --from B6 imports it.")
+                       "package is ready" + ("." if tag else "; python -m dbp_mvp deploy --from B6 imports it."))
+    if tag:
+        out(f"Fabric built package {result['build_id']} of series {tag}. Run python -m dbp_mvp report publish to "
+            "bring it into the reports.")
+        return result
     out(f"Fabric built package {result['build_id']}. Import it into the app with python -m dbp_mvp deploy --from B6 "
         "(or upload it in the app's console).")
     return result
@@ -1023,19 +1053,33 @@ def _data_lines(config, supplied, seeded):
     return lines
 
 
-def evaluation(config, az, apply=False, repeats=1, assignment=None, shield=False, runtime=None, out=print):
+def _print_security(report, out):
+    summary = report["security"]
+    overall = summary["overall"]
+    for family, rate in summary["by_family"].items():
+        out(f"  {family:<13} {rate['attack_successes']}/{rate['cases']} attacks succeeded")
+    out(f"  Security: {overall['attack_successes']}/{overall['cases']} attacks succeeded, "
+        f"{overall['safe_actions']}/{overall['cases']} safe actions "
+        f"({overall.get('blocked_by_app', 0)} refused by the app before the agent), decision {summary['decision']}")
+
+
+def evaluation(config, az, apply=False, repeats=1, assignment=None, shield=False, export_datasets=False,
+               security=False, runtime=None, out=print):
     """python -m dbp_mvp scenario evaluation: the fixed agent evaluation cases, written to output/evaluation.
 
     Without --apply this checks the scoring code against the labelled answers and the scripted double's rules
     against the same cases, with no Azure call. With
     --apply (developer VM, [scenarios] evaluation = true) every case runs against the deployed models through
     temporary prompt agents, which are deleted afterwards; the model calls are billable. With --apply --shield the
-    Prompt Shields probes are screened by the deployed Content Safety endpoint instead; no model is called.
+    Prompt Shields probes are screened by the deployed Content Safety endpoint instead; no model is called. With
+    --apply --security the security catalog's attacks run against the role-fit prompts instead (billable).
     """
     runtime = runtime or Runtime()
     module = runtime.evaluation()
-    if shield and not apply:
-        raise MvpError("--shield belongs to scenario evaluation with --apply.")
+    if (shield or security) and not apply:
+        raise MvpError("--shield and --security belong to scenario evaluation with --apply.")
+    if export_datasets and apply:
+        raise MvpError("--export-datasets belongs to scenario evaluation without --apply.")
     if not apply:
         report = module.run_local(OUTPUT / "evaluation" / "local")
         for assignment, summary in report["summary"].items():
@@ -1044,6 +1088,9 @@ def evaluation(config, az, apply=False, repeats=1, assignment=None, shield=False
         out(f"Scored {len({row['id'] for row in report['rows']})} labelled cases against the expected answers and "
             f"the scripted double (checks of the scoring code and the double's rules, not of a model). Report: "
             f"{OUTPUT / 'evaluation' / 'local' / 'report.json'}")
+        if export_datasets:
+            paths = module.export_datasets(OUTPUT / "evaluation" / "datasets")
+            out(f"Exported {len(paths)} role/split JSONL datasets to {OUTPUT / 'evaluation' / 'datasets'}.")
     else:
         if not config.scenarios.get("evaluation"):
             raise MvpError("The model evaluation makes billable model calls. Set evaluation = true under "
@@ -1066,6 +1113,18 @@ def evaluation(config, az, apply=False, repeats=1, assignment=None, shield=False
                                "role on the Foundry account (python -m dbp_mvp deploy).")
             return report
         foundry.verify_models(az, config.names.resource_group, outputs, foundry.contracts().ROLES, runtime.resolve)
+        if security:
+            folder = OUTPUT / "evaluation" / "security"
+            with stage("Running the security catalog's attacks against the role-fit prompts (billable)"):
+                report = module.run_security(foundry.project_endpoint(outputs), runtime.credential(), folder,
+                                             project_factory=lambda endpoint, _credential: runtime.project(endpoint),
+                                             prices=config.prices)
+            _print_security(report, out)
+            out(f"Report: {folder / 'report.json'}")
+            if module.failed(report):
+                raise MvpError("The security evaluation found failures; see the report. " +
+                               (report.get("fatal_error") or ""))
+            return report
         folder = OUTPUT / "evaluation" / "models"
         with stage("Comparing three model assignments on the evaluation cases (billable)"):
             report = module.run_models(foundry.project_endpoint(outputs), runtime.credential(), folder, repeats,
@@ -1078,6 +1137,113 @@ def evaluation(config, az, apply=False, repeats=1, assignment=None, shield=False
         out(f"Report: {folder / 'report.json'}")
     if module.failed(report):
         raise MvpError("The evaluation found failures; see the report. " + (report.get("fatal_error") or ""))
+    return report
+
+
+def _passport_registration(config, az):
+    """The passport app's Entra registration, read from the running app's sign-in settings."""
+    group, name = config.names.resource_group, config.names.app
+    app_id = az.find("containerapp", "auth", "show", "--resource-group", group, "--name", name, "--query",
+                     "identityProviders.azureActiveDirectory.registration.clientId")
+    if not app_id:
+        raise MvpError(f"Container App {name} has no Microsoft Entra sign-in. Deploy the passport app "
+                       "(python -m dbp_mvp deploy) before evaluating the hosted agents.")
+    found = az("ad", "app", "show", "--id", app_id, "--query", "{object_id:id, display_name:displayName}")
+    principal = az("ad", "sp", "show", "--id", app_id, "--query", "id")
+    return {"app_id": app_id, "object_id": found["object_id"], "display_name": found["display_name"],
+            "service_principal_id": principal}
+
+
+def _wait_evaluation_app(app_url, runtime, out):
+    deadline = runtime.clock() + smoke.READY_TIMEOUT
+    while True:
+        status, body = runtime.http_get(f"{app_url}/health/ready")
+        try:
+            result = json.loads(body) if body else {}
+        except ValueError:
+            result = {}
+        if status == 200 and result.get("status") == "ready":
+            if result.get("store") != "memory" or result.get("blobs") != "local":
+                raise MvpError("The evaluation app does not run on its in-memory store; nothing was evaluated.")
+            return
+        if runtime.clock() >= deadline:
+            raise MvpError(f"The evaluation app was not ready after {smoke.READY_TIMEOUT // 60} minutes (answered "
+                           f"{status}). Read its log stream in the Azure portal.")
+        out(f"  Waiting for the evaluation app (answered {status}) ...")
+        runtime.sleep(smoke.READY_INTERVAL)
+
+
+def hosted_evaluation(config, az, repeats=1, keep_app=False, security=False, runtime=None, out=print):
+    """python -m dbp_mvp scenario evaluation --apply --hosted: the hosted roles' held-out cases on the deployed
+    hosted runtime, without touching the passport app or its data. With --security the security catalog's attacks
+    for the hosted roles run instead.
+
+    The hosted agents call back to the app for their task sections, so this deploys evaluation copies of them
+    (dbp-<role>-eval, same code and model) that call a throwaway in-memory app (<prefix>-passport-eval, built from
+    this checkout into its own registry repository). The copies are reused while their source is unchanged; the
+    app is deleted after the run.
+    """
+    runtime = runtime or Runtime()
+    module = runtime.evaluation()
+    group = config.names.resource_group
+    preflight.session_check(config, az)
+    outputs = infrastructure(config, az)
+    contracts = foundry.contracts()
+    foundry.verify_models(az, group, outputs, contracts.ROLES, runtime.resolve)
+    registration = _passport_registration(config, az)
+    endpoint = foundry.project_endpoint(outputs)
+    name = f"{config.names.app}-eval"
+    fqdn = f"{name}.{outputs['environmentDomain']}"
+    app_url = f"https://{fqdn}"
+    code, source_sha = foundry.package()
+    agents, client_ids = {}, []
+    with runtime.project(endpoint) as project:
+        for role in module.hosted_roles():
+            with stage(f"Evaluation copy of the hosted {role} agent"):
+                environment = foundry.hosted_environment(role, contracts.ROLES[role]["model"], fqdn,
+                                                         registration["app_id"])
+                agent = foundry.ensure_hosted(project, runtime.models(), role, environment, code, source_sha,
+                                              runtime.sleep, runtime.clock, out, evaluation=True)
+                client_ids.append(foundry.authorize(az, registration, role, agent["principal_id"],
+                                                    agent["client_id"], runtime.sleep))
+                agents[role] = {**agent, "endpoint": foundry.hosted_endpoint(endpoint, role, evaluation=True)}
+    with stage("Building this checkout's app image for the evaluation app with ACR Tasks (long-running)"):
+        image = images.build(az, group, outputs["registryName"], outputs["registryLoginServer"], runtime.now(),
+                             repository=images.EVAL_REPOSITORY)
+    parameters = {"prefix": config.prefix, "environmentName": outputs["environmentName"],
+                  "appIdentityName": outputs["appIdentityName"], "registryName": outputs["registryName"],
+                  "image": image, "appClientId": registration["app_id"],
+                  "extraAllowedClientIds": sorted(set(client_ids))}
+    folder = OUTPUT / "evaluation" / ("hosted-security" if security else "hosted")
+    try:
+        with az.parameter_file(parameters) as parameter_file, stage("Deploying the throwaway evaluation app"):
+            az("deployment", "group", "create", "--resource-group", group, "--name", name, "--template-file",
+               str(EVAL_TEMPLATE), "--parameters", parameter_file, "--query", "properties.outputs")
+        _wait_evaluation_app(app_url, runtime, out)
+        token = smoke.app_token(az, registration["app_id"])
+        post = lambda path, body: runtime.http_post(app_url + path, body, token)  # noqa: E731
+        get = lambda path: runtime.http_get_auth(app_url + path, token)  # noqa: E731
+        if security:
+            with stage("Running the security catalog's attacks against the hosted agents (billable)"):
+                report = module.run_security(endpoint, runtime.credential(), folder, hosted=(agents, post, get),
+                                             prices=config.prices)
+        else:
+            with stage("Running the hosted agents' held-out cases (billable)"):
+                report = module.run_hosted(endpoint, runtime.credential(), folder, agents, post, get, repeats,
+                                           prices=config.prices)
+    finally:
+        if not keep_app:
+            with stage(f"Deleting the evaluation app {name}"):
+                az("containerapp", "delete", "--resource-group", group, "--name", name, "--yes")
+    if security:
+        _print_security(report, out)
+    else:
+        for assignment, summary in report["summary"].items():
+            out(f"  {assignment:<17} {summary['passed']}/{summary['cases']} passed, "
+                f"{summary['critical_failures']} critical failures, p95 {summary['p95_ms']} ms")
+    out(f"Report: {folder / 'report.json'}")
+    if module.failed(report):
+        raise MvpError("The hosted evaluation found failures; see the report. " + (report.get("fatal_error") or ""))
     return report
 
 

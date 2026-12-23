@@ -8,12 +8,15 @@
   minute while it resumes, so opening a connection is retried.
 """
 
+import json
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from .perf import read_timing, record_query
 from .store import (
-    IDENTITY, MAX_ATTEMPTS, TABLES, ConflictError, F, StoreError, T, check_key, check_row, format_utc, key_of,
+    IDENTITY, MAX_ATTEMPTS, TABLES, ConflictError, F, N, S, StoreError, T, check_key, check_row, empty_select,
+    format_utc, key_of, select_options,
 )
 
 TRANSIENT = ("40613", "40197", "40501", "49918", "49919", "49920", "not currently available",
@@ -75,18 +78,43 @@ class SqlTx:
         rows = self.select(table, **dict(zip(TABLES[table][1], key, strict=True)))
         return rows[0] if rows else None
 
-    def select(self, table, **where):
-        mode, keys, types = TABLES[table]
-        columns = list(types)
-        unknown = set(where) - set(columns)
-        if unknown:
-            raise StoreError(f"{table}: unknown filter {sorted(unknown)}")
-        sql = f"SELECT {', '.join(columns)} FROM dbp.{table}"
-        if where:
-            sql += " WHERE " + " AND ".join(f"{c} = ?" for c in where)
-        sql += " ORDER BY " + ", ".join(keys)
-        self.cursor.execute(sql, [to_sql(types[c], v) for c, v in where.items()])
-        return [_row(table, columns, r) for r in self.cursor.fetchall()]
+    def select(self, table, *, columns=None, limit=None, order_by=(), descending=False, **where):
+        columns, order, types = select_options(table, columns, order_by, limit, where)
+        if empty_select(limit, where):
+            return []
+        top = "TOP (?) " if limit is not None else ""
+        sql = f"SELECT {top}{', '.join(columns)} FROM dbp.{table}"
+        params = [] if limit is None else [limit]
+        filters = []
+        json_types = {S: "varchar(8000)", N: "bigint", F: "decimal(38, 12)", T: "datetime2(3)"}
+        for column, value in where.items():
+            kind = types[column]
+            if isinstance(value, (tuple, list, set, frozenset)):
+                values = list(dict.fromkeys(v for v in value if v is not None))
+                if len(values) <= 32:
+                    filters.append(f"{column} IN ({', '.join('?' for _ in values)})")
+                    params.extend(to_sql(kind, v) for v in values)
+                else:
+                    # Keep large scopes below SQL Server's parameter limit, with an explicit value type for joins.
+                    sql_type = json_types[kind]
+                    if kind == S and ((table, column) == ("AuditEvents", "subject") or
+                                      any(not str(item).isascii() for item in values)):
+                        sql_type = "nvarchar(max)"
+                    filters.append(f"{column} IN (SELECT value FROM OPENJSON(?) WITH (value {sql_type} '$'))")
+                    params.append(json.dumps(values))
+            else:
+                filters.append(f"{column} = ?")
+                params.append(to_sql(kind, value))
+        if filters:
+            sql += " WHERE " + " AND ".join(filters)
+        sql += " ORDER BY " + ", ".join(f"{c} DESC" if descending else c for c in order)
+        start = time.perf_counter()
+        try:
+            self.cursor.execute(sql, params)
+            rows = self.cursor.fetchall()
+        finally:
+            record_query(start)
+        return [_row(table, columns, r) for r in rows]
 
     def update(self, table, row, expected_row_version):
         mode, keys, types = TABLES[table]
@@ -142,7 +170,11 @@ class SqlStore:
 
     @contextmanager
     def read(self):
+        start = time.perf_counter()
         connection = self._connect(autocommit=True)
+        if timing := read_timing.get():
+            timing.reads += 1
+            timing.connect_ms += (time.perf_counter() - start) * 1000
         try:
             yield SqlTx(connection.cursor())
         finally:

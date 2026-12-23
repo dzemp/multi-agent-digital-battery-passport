@@ -14,6 +14,7 @@ from .service import COMMAND_ID, LOT_ID, MAX_JSON_EVIDENCE_BYTES, CommandError
 PROVENANCE_ID = re.compile(r"^PV-[0-9a-f]{61}$")
 MAX_VERIFY_CHARS = 20000
 ATTEMPT_ID = re.compile(r"^[0-9a-f]{32}$")
+EVALUATION_CASE_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 SHIELD_ACTOR, SHIELD_REASON = prompt_shields.ACTOR, prompt_shields.REVIEW_REASON
 
 
@@ -213,6 +214,36 @@ class AgentService:
                 raise CommandError(404, "agent_task_not_found", "No such agent task.")
             self.service._audit(tx, "agent-workflow", "agent_attempt_started", task_id,
                                 {"attempt_id": attempt_id})
+
+    def prepare_evaluation(self, role, case_id, context, actor):
+        """Only on the throwaway evaluation app: store a held-out case's sections as a task and start one attempt,
+        so the evaluation copy of a hosted agent reads them through its normal authenticated callback."""
+        if ROLES.get(role, {}).get("kind") != "hosted":
+            raise CommandError(422, "evaluation_role", "Only hosted agent roles are evaluated through the app.")
+        if not isinstance(case_id, str) or not EVALUATION_CASE_ID.fullmatch(case_id):
+            raise CommandError(422, "bad_case_id", "Use a lowercase case ID of at most 64 characters.")
+        if not isinstance(context, dict) or set(context) != set(SECTIONS[role]):
+            raise CommandError(422, "evaluation_context",
+                               f"Send exactly the {role} sections: {', '.join(SECTIONS[role])}.")
+        task_id, attempt_id = f"ev-{uuid.uuid4().hex}", uuid.uuid4().hex
+        task = {"task_id": task_id, "role": role, "subject": case_id, "context_hash": fingerprint(context),
+                "context_json": record_json(context),
+                "request_json": record_json({"role": role, "subject": case_id, "event": None, "evaluation": True}),
+                "actor": actor, "created_utc": self.service.clock()}
+        self.service.require_schema()
+        with self.service.store.transaction() as tx:
+            tx.insert("AgentTasks", task)
+            self.service._audit(tx, actor, "agent_evaluation_prepared", task_id, {"case_id": case_id, "role": role})
+        self.start_attempt(task_id, attempt_id)
+        return {"task_id": task_id, "attempt_id": attempt_id}
+
+    def attempt_reads(self, task_id, attempt_id):
+        """The sections an attempt read, in order: the grounding evidence of an evaluated hosted run."""
+        if not isinstance(attempt_id, str) or not ATTEMPT_ID.fullmatch(attempt_id):
+            raise CommandError(422, "bad_attempt_id", "Use a 32-character lowercase hexadecimal attempt ID.")
+        with self.service.store.read() as tx:
+            return [json.loads(a["detail"])["section"] for a in tx.select("AuditEvents", action="agent_tool_read")
+                    if a["subject"] == task_id and json.loads(a["detail"]).get("attempt_id") == attempt_id]
 
     def screen(self, task, runner):
         """Prompt Shields screens supplier evidence before any model reads it. A detected attack opens a sourcing

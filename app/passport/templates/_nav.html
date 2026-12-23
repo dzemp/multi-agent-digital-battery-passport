@@ -23,10 +23,18 @@
     <details class="nav-fold"{% if place.page in ("passport", "trail") %} open{% endif %}>
     <summary class="side-label">Browse batteries</summary>
     <p class="side-label" id="side-batch">{{ nav.series }}</p>
+    {% if nav.battery_filters %}
+    <fieldset class="battery-filter">
+      <legend class="visually-hidden">Show batteries</legend>
+    {% for f in nav.battery_filters %}
+      <label><input type="radio" name="battery-filter" id="bf-{{ f.key }}" value="{{ f.key }}"{% if loop.first %} checked{% endif %}>{{ f.label }} <span class="count">{{ f.count }}</span></label>
+    {% endfor %}
+    </fieldset>
+    {% endif %}
     <ul class="side-list" aria-labelledby="side-batch">
     {% for b in nav.batteries %}
       {% set here = place.battery == b.battery_id %}
-      <li class="side-battery{% if here %} is-here{% endif %}">
+      <li class="side-battery{% if here %} is-here{% endif %}" data-filter="{{ b.filter }}">
         <div class="battery-line">
           {{ brand.icon("battery", 18) }}<span class="battery-id">{{ b.battery_id }}</span>
           <span class="side-state s-{{ b.tone }}">{{ b.status }}</span>

@@ -220,35 +220,54 @@ class SimulatorTests(TempFolder):
             "  supplier   complete      2", "  issuance   complete      3", "  lifecycle  aftercare     7",
             "  per act: prepare 16, complete 5, aftercare 7; total 28"])
         self.assertEqual(simulator.estimate_lines(5)[-2:], [
-            "  per act: prepare 26, complete 7, aftercare 7; total 40",
-            "Seeded data issues in 1 of 5 added batteries: adverse_audited 1"])
+            "  per act: prepare 26, complete 5, aftercare 7; total 38",
+            "Data-quality profile strained: seeded data issues in 1 of 5 added batteries: mismatch_open 1"])
+
+    def test_series_differ_in_how_many_issues_they_carry_and_which(self):
+        tags = [f"V{n}" for n in range(60)]
+        plans = {tag: simulator.issue_plan(simulator.MAX_BATTERIES, tag) for tag in tags}
+        counts = sorted(len(plan) for plan in plans.values())
+        self.assertLessEqual(counts[0], 1)
+        self.assertGreaterEqual(counts[-1], 15)
+        self.assertGreater(len(set(counts)), 10)
+        self.assertGreater(len({frozenset(plan.values()) for plan in plans.values()}), 10)
+        seen = {kind for plan in plans.values() for kind in plan.values()}
+        self.assertEqual(seen, set(simulator.ISSUES))
+        self.assertEqual({simulator.quality_profile(simulator.MAX_BATTERIES, tag) for tag in tags},
+                         set(simulator.QUALITY_PROFILES))
+        topics = {tuple(simulator.allegation_topics("LOT-CO-D", 10, tag)) for tag in tags}
+        self.assertEqual({t for pair in topics for t in pair}, set(simulator.ALLEGATIONS))
+        report = simulator.adverse_report("V1", "LOT-CO-D", "Mine Crest", ["forced_labour"])
+        self.assertEqual([a["topic"] for a in report["allegations"]], ["forced_labour"])
 
     def test_added_batteries_carry_seeded_issues_the_same_way_every_time(self):
-        self.assertEqual((simulator.issue_plan(0), simulator.issue_plan(2, "S3")), ({}, {}))
-        plan = simulator.issue_plan(8, "S3")
-        self.assertEqual(plan, simulator.issue_plan(8, "S3"))
-        self.assertEqual(sorted(plan.values()), sorted(simulator.ISSUES))
-        self.assertNotEqual(plan, simulator.issue_plan(8, "S4"))
-        large = simulator.issue_plan(simulator.MAX_BATTERIES, "S3")
-        self.assertEqual(len(large), round(simulator.ISSUE_SHARE * simulator.MAX_BATTERIES))
-        self.assertEqual(set(large.values()), set(simulator.ISSUES))
-        self.assertFalse(set(large) & set(simulator.STORY))
-        state = self.prepare(8, tag="S3")
+        self.assertEqual(simulator.issue_plan(0), {})
+        plan = simulator.issue_plan(18, "A7")
+        self.assertEqual(plan, simulator.issue_plan(18, "A7"))
+        self.assertEqual(set(plan.values()), set(simulator.ISSUES))
+        self.assertNotEqual(plan, simulator.issue_plan(18, "A8"))
+        self.assertFalse(set(simulator.issue_plan(simulator.MAX_BATTERIES, "A7")) & set(simulator.STORY))
+        state = self.prepare(18, tag="A7")
+        self.assertEqual((state["profile"], state["issues"]), (simulator.quality_profile(18, "A7"), plan))
         files = self.package(state)
-        self.assertEqual(json.loads(files["manifest.json"])["totals"], {"ready": 11, "blocked": 2})
+        self.assertEqual(json.loads(files["manifest.json"])["totals"], {"ready": 19, "blocked": 4})
         lots = {row["lot_id"] for row in rows(files, "lots.jsonl")}
-        self.assertTrue({"LOT-LI-C-S3", "LOT-LI-D-S3", "LOT-CO-C-S3", "LOT-CO-D-S3", "LOT-CO-E-S3"} <= lots)
-        self.assertEqual(simulator.critical_lots("S3", 8)[-5:],
-                         ["LOT-LI-C-S3", "LOT-LI-D-S3", "LOT-CO-C-S3", "LOT-CO-D-S3", "LOT-CO-E-S3"])
+        self.assertTrue({"LOT-LI-C-A7", "LOT-LI-D-A7", "LOT-CO-C-A7", "LOT-CO-D-A7", "LOT-CO-E-A7"} <= lots)
+        self.assertEqual(simulator.critical_lots("A7", 18)[-5:],
+                         ["LOT-LI-C-A7", "LOT-LI-D-A7", "LOT-CO-C-A7", "LOT-CO-D-A7", "LOT-CO-E-A7"])
         parties = {entry["party_id"]: entry["lot_ids"] for entry in json.loads(
             simulator.build_paths(self.folder, state)["registry"].read_bytes())["parties"]}
-        self.assertIn("LOT-NI-B-S3", parties["SUP-WOODGROVE"])
-        self.assertEqual(list(simulator.correction_messages("S3", 8)), ["LOT-LI-A-S3", "LOT-LI-C-S3"])
-        self.assertEqual([lot for _, _, lot in simulator.audit_uploads("S3", 8)], ["LOT-CO-B-S3", "LOT-CO-C-S3"])
-        documents = simulator.evidence_documents("S3", 8)
+        self.assertIn("LOT-NI-B-A7", parties["SUP-WOODGROVE"])
+        self.assertEqual(list(simulator.correction_messages("A7", 18)), ["LOT-LI-A-A7", "LOT-LI-C-A7"])
+        self.assertEqual([lot for _, _, lot in simulator.audit_uploads("A7", 18)], ["LOT-CO-B-A7", "LOT-CO-C-A7"])
+        documents = simulator.evidence_documents("A7", 18)
         claim = json.loads(simulator.evidence_bytes(documents["lot-li-c-supplier-claim-v1.json"]))
         record = json.loads(simulator.evidence_bytes(documents["lot-li-c-transport-record.json"]))
         self.assertNotEqual(claim["origin_site"], record["loaded_at_site"])
+        adverse = documents["lot-co-c-adverse-report.json"]
+        self.assertEqual([a["topic"] for a in adverse["allegations"]], simulator.allegation_topics("LOT-CO-C", 18, "A7"))
+        self.assertEqual([f["topic"] for f in documents["lot-co-c-audit-report.json"]["findings"]],
+                         [a["topic"] for a in adverse["allegations"]])
 
     def test_the_command_line_reports_errors_with_exit_code_2(self):
         out, err = io.StringIO(), io.StringIO()
@@ -633,13 +652,13 @@ class PackageCheckTests(TempFolder):
 
 
 class ExportTests(TempFolder):
-    ROW = {"battery_id": "B-001", "model_id": simulator.MODEL_ID, "plant_id": "PLANT-SE", "batch_id": "BATCH-1",
+    ROW = {"battery_id": "B-001", "series_id": "SERIES-MAIN", "model_id": simulator.MODEL_ID, "plant_id": "PLANT-SE", "batch_id": "BATCH-1",
            "chemistry": "NMC811", "rated_kwh": 75.0, "eligibility": "eligible", "hold_reason": None,
            "lifecycle_status": "active", "committed_version": 1, "committed_utc": "2026-11-12T08:00:00Z",
            "snapshot_state": "written", "footprint_per_kwh": 61.5, "footprint_verified": 1, "recycled_co_pct": 12.0,
            "recycled_li_pct": 4.0, "recycled_ni_pct": 8.0, "successor_id": None,
            "second_life_value_eur_illustrative": None, "registry_status": "not_registered", "data_label": "synthetic"}
-    LOT = {"lot_id": "LOT-LI-A", "supplier_id": "SUP-LI", "material": "lithium", "claim_status": "verified",
+    LOT = {"lot_id": "LOT-LI-A", "series_id": "SERIES-MAIN", "supplier_id": "SUP-LI", "material": "lithium", "claim_status": "verified",
            "case_state": "none", "fields_complete": 1, "data_label": "synthetic"}
     ID = "EXP-20261112T080000Z"
 
@@ -676,11 +695,11 @@ class ExportTests(TempFolder):
                 entry.update(sha256=digest(data), record_count=len(data.splitlines()))
         return {**files, name: data, "manifest.json": (canonical(manifest) + "\n").encode("utf-8")}
 
-    def test_an_export_v2_round_trips_with_both_files_and_the_manifest_last(self):
+    def test_an_export_v3_round_trips_with_both_files_and_the_manifest_last(self):
         files = make_export([self.ROW], [self.LOT], self.ID, "2026-11-12T08:00:00Z")
         self.assertEqual(list(files), [EXPORT_FILE, LOT_CLAIMS_FILE, "manifest.json"])
         manifest, rows_, lots = read_export(files, self.ID)
-        self.assertEqual((rows_, lots, manifest["schema_version"]), ([self.ROW], [self.LOT], "2"))
+        self.assertEqual((rows_, lots, manifest["schema_version"]), ([self.ROW], [self.LOT], "3"))
         self.assertEqual([(f["name"], f["record_count"]) for f in manifest["files"]],
                          [(EXPORT_FILE, 1), (LOT_CLAIMS_FILE, 1)])
         self.assertEqual(manifest["columns"], list(STATUS_COLUMNS))
@@ -753,6 +772,37 @@ class ExportTests(TempFolder):
         self.assertEqual((result["not_in_export_count"], result["not_in_export"]),
                          (4, ["B-002", "B-003", "B-004", "B-005"]))
         self.assertEqual(result["success_measures"][0]["not_in_export"], 4)
+
+    def test_a_tagged_series_built_through_the_same_pipeline_reports_beside_main(self):
+        state = simulator.prepare(0, "T1", self.folder, now=clock())
+        ingest = simulator.build_paths(self.folder, state)["ingest"]
+        for path in ingest.rglob("*"):
+            if path.is_file():
+                self.store.write_file("ingest", path.relative_to(ingest).as_posix(), path.read_bytes())
+        config = {"registry": registry(), "code_hash": code_hash(), "factors": FACTORS}
+        parameters = {key: str(state[key]) for key in ("delivery_set", "build_id", "build_sequence", "completed_utc")}
+        for step in ("bronze_load", "silver_normalise", "gold_package"):
+            steps.run_step(step, self.store, config, parameters)
+        tagged = [{**row, "battery_id": row["battery_id"] + "-T1", "series_id": "SERIES-MAIN-T1"}
+                  for row in self.story(committed=("B-001", "B-002"))]
+        result = self.export(self.ID, self.story() + tagged)
+        self.assertEqual(result["not_in_export_count"], 0)
+        current = self.store.read_table("reporting", "passport_status_current")
+        self.assertEqual({(r["series_id"], r["battery_id"].endswith("-T1")) for r in current},
+                         {("SERIES-MAIN", False), ("SERIES-MAIN-T1", True)})
+        self.assertEqual((result["success_measures"][0]["produced"], result["success_measures"][0]["published"]),
+                         (10, 3))
+
+    def test_history_rows_of_an_older_export_schema_gain_the_new_columns(self):
+        old = {key: value for key, value in {**self.ROW, "export_id": "EXP-20261111T080000Z",
+                                             "generated_utc": "2026-11-11T08:00:00Z"}.items() if key != "series_id"}
+        table = self.folder / "lake" / "reporting" / "Tables" / "passport_status_history.json"
+        table.parent.mkdir(parents=True, exist_ok=True)
+        table.write_text(json.dumps([old]), encoding="utf-8")  # written before series_id existed
+        self.export(self.ID, [self.ROW])
+        history = self.store.read_table("reporting", "passport_status_history")
+        self.assertEqual([(r["export_id"], r["series_id"]) for r in history],
+                         [("EXP-20261111T080000Z", None), (self.ID, "SERIES-MAIN")])
 
 
 if __name__ == "__main__":

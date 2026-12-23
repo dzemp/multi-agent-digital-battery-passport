@@ -143,6 +143,8 @@ class Workspace(unittest.TestCase):
         self.lines = []
         self.enterContext(mock.patch.object(config, "_git", fake_git))
         self.enterContext(mock.patch("dbp_mvp.fabric.time.sleep"))
+        # Tests may run on an Azure VM: never ask the real instance metadata service which machine this is.
+        self.enterContext(mock.patch.object(devbox, "_instance_resource_id", side_effect=OSError("not in Azure")))
 
     def out(self, text=""):
         self.lines.append(text)
@@ -215,6 +217,22 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(copy, dataclasses.replace(settings, repo_url=repository.url, repo_ref="main"))
         self.assertEqual(copy.models[0]["sku"], "DataZoneStandard")
         self.assertNotRegex(json.dumps(settings.as_dict()), "(?i)password|secret")
+
+    def test_microsoft_model_format_round_trips_to_bicep(self):
+        settings = make_config(models=[{"name": "decision-1.1", "model_name": "Microsoft-Decision-1.1",
+                                        "format": "Microsoft", "version": "1", "capacity": 10}])
+        self.assertEqual(settings.models[0], {"name": "decision-1.1",
+                                              "model_name": "Microsoft-Decision-1.1", "format": "Microsoft",
+                                              "version": "1", "sku": "DataZoneStandard", "capacity": 10})
+        self.assertEqual(settings.bicep_parameters("unit-object-id", "not-a-secret", True)["models"][0], {
+            "name": "decision-1.1",
+            "model": {"format": "Microsoft", "name": "Microsoft-Decision-1.1", "version": "1"},
+            "sku": {"name": "DataZoneStandard", "capacity": 10}})
+        copy = config.parse(tomllib.loads(settings.to_toml()))
+        self.assertEqual(copy.models, settings.models)
+        with self.assertRaisesRegex(config.ConfigError, "containing 'microsoft' or 'windows'"):
+            make_config(models=[{"name": "microsoft-decision-1.1", "model_name": "Microsoft-Decision-1.1",
+                                 "format": "Microsoft", "version": "1", "capacity": 10}])
 
     def test_prices_come_from_a_file_next_to_the_settings_and_travel_inline(self):
         folder = Path(tempfile.mkdtemp(prefix="dbp-mvp-test-"))
@@ -377,6 +395,11 @@ class PreflightTests(unittest.TestCase):
         errors, warnings = preflight.quota_shortfalls(models, usages, {})
         self.assertEqual((len(errors), len(warnings)), (1, 1))
         self.assertEqual(preflight.quota_shortfalls(models[:1], usages, {"gpt-5.4": 10}), ([], []))
+        decision = {"name": "decision-1.1", "model_name": "Microsoft-Decision-1.1",
+                    "format": "Microsoft", "sku": "DataZoneStandard", "capacity": 10}
+        decision_usage = [{"name": {"value": "AIServices.DataZoneStandard.Microsoft-Decision-1.1"},
+                           "limit": 20, "currentValue": 0}]
+        self.assertEqual(preflight.quota_shortfalls([decision], decision_usage, {}), ([], []))
 
     def test_session_must_match_the_configuration(self):
         settings = make_config()
@@ -494,7 +517,7 @@ class PreflightTests(unittest.TestCase):
         for expected in ("Owner", "OpenAI.DataZoneStandard.gpt-5.6-terra", "no project=battery-passport tag",
                          "is in westeurope"):
             self.assertIn(expected, message)
-        self.assertEqual(len(warnings), 2)  # no quota entry for the two other models
+        self.assertEqual(len(warnings), 3)  # no quota entry for the three other deployments
 
 
 class Cloud:
@@ -706,6 +729,47 @@ class BootstrapTests(Workspace):
         self.assertEqual(bootstrap.parse_marker(text), {"tools": "ready", "clone": "existing", "venv": "ready"})
         self.assertIsNone(bootstrap.parse_marker("DBP_MVP_DEVBOX: tools=maybe"))
 
+    def on_the_vm(self, *sessions):
+        self.enterContext(mock.patch.object(devbox, "_instance_resource_id",
+                                            return_value=devbox.vm_id(self.settings).upper()))
+        self.enterContext(mock.patch.object(devbox, "_connected_addresses", return_value=list(sessions)))
+        self.cloud.vm_exists = True
+
+    def test_on_the_vm_a_session_from_another_address_stops_before_any_change(self):
+        self.on_the_vm("20.50.0.99", "10.64.2.10")
+        with self.assertRaisesRegex(MvpError, rf"connected over Remote Desktop from 20\.50\.0\.99, but client_ip "
+                                              rf"in config/mvp\.toml is {CLIENT_IP}"):
+            self.run_bootstrap()
+        self.assertEqual(self.cloud.az.calls, [])
+        self.preflight.assert_not_called()
+        self.assertFalse(self.state.path.exists())
+
+        self.run_bootstrap(what_if=True)  # a preview changes nothing, so it only warns
+        self.assertIn("warning: This is the developer VM", self.printed)
+        self.assertEqual(len(self.cloud.az.called(r"^deployment sub what-if")), 1)
+
+    def test_on_the_vm_the_setup_copy_is_skipped_and_access_stays_with_the_session(self):
+        self.on_the_vm(CLIENT_IP)
+        self.cloud.az.on(r"^network nsg rule show", {"one": "20.50.0.99/32", "many": None})
+        self.run_bootstrap()
+        az = self.cloud.az
+        self.assertEqual(az.called(r"^vm run-command"), [])
+        self.assertEqual(az.called(r"^network nsg rule update"),
+                         ["network nsg rule update --resource-group mvp01-rg --nsg-name mvp01-devbox-nsg --name "
+                          f"AllowRdpFromClient --source-address-prefixes {CLIENT_IP}/32"])
+        self.assertEqual(set(self.state.data["phases"]), {"A0", "A1", "A3"})
+        for expected in ("A2 developer VM: skipped", "Stage A complete on the developer VM mvp01-devbox",
+                         f"cd {config.ROOT}", r".\.venv\Scripts\python -m dbp_mvp deploy", "on another machine"):
+            self.assertIn(expected, self.printed)
+        for absent in ("Connect to the developer VM", "from this laptop", "git clone"):
+            self.assertNotIn(absent, self.printed)
+
+    def test_on_the_vm_unreadable_sessions_warn_and_continue(self):
+        self.on_the_vm()
+        self.run_bootstrap()
+        self.assertIn("make sure that is the public address you connect from", self.printed)
+        self.assertTrue(self.state.done("A3"))
+
 
 class DevboxTests(Workspace):
     NOW = datetime(2026, 11, 12, 9, 0, tzinfo=timezone.utc)
@@ -736,6 +800,12 @@ class DevboxTests(Workspace):
         with self.assertRaisesRegex(MvpError, "not a public IPv4"):
             devbox.access(az, make_config(), "10.0.0.4")
         self.assertEqual(len(az.calls), 2)
+
+    def test_rdp_sessions_keep_public_ipv4_only_and_failures_are_unknown(self):
+        self.assertEqual(devbox.rdp_clients(lambda: ["20.50.0.10", "10.64.2.10", "::1", "20.50.0.10"]),
+                         {"20.50.0.10"})
+        self.assertIsNone(devbox.rdp_clients(mock.Mock(side_effect=OSError("no shell"))))
+        self.assertIsNone(devbox.rdp_clients(mock.Mock(side_effect=subprocess.TimeoutExpired("powershell", 30))))
 
     def test_source_ip_access_recreates_a_removed_rule(self):
         az = FakeAzure([(r"^network nsg rule show", NOT_FOUND), (r"^network nsg rule create", None)])
@@ -1069,6 +1139,20 @@ class CliTests(Workspace):
         self.assertEqual(code, 1)
         self.assertIn("az account set", errors)
         self.assertEqual(az.called(r"^vm "), [])
+
+    def test_commands_that_remove_the_vm_refuse_to_run_on_it(self):
+        settings = make_config()
+        az = FakeAzure(session_routes())
+        with mock.patch.object(cli, "load", return_value=settings), \
+                mock.patch.object(cli, "Azure", return_value=az), \
+                mock.patch.object(cli, "State", return_value=self.state), \
+                mock.patch.object(devbox, "_instance_resource_id", return_value=devbox.vm_id(settings)):
+            for argv, expected in ((("vm", "stop"), "vm stop would shut down"),
+                                   (("teardown", "--yes"), "teardown would delete")):
+                code, errors = self.main(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn(f"This is the developer VM mvp01-devbox: {expected} the machine", errors)
+        self.assertEqual(az.calls, [])
 
 
 if __name__ == "__main__":

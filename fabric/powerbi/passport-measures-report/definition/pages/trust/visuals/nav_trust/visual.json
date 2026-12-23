@@ -3,11 +3,11 @@
   "name": "nav_trust",
   "position": {
     "x": 16,
-    "y": 502,
+    "y": 560,
     "width": 188,
     "height": 48,
-    "z": 24,
-    "tabOrder": 14
+    "z": 25,
+    "tabOrder": 15
   },
   "visual": {
     "visualType": "actionButton",
@@ -175,7 +175,7 @@
             "text": {
               "expr": {
                 "Literal": {
-                  "Value": "'06  Trust and gaps'"
+                  "Value": "'07  Trust and gaps'"
                 }
               }
             },

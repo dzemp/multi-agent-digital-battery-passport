@@ -378,7 +378,7 @@ def cloud_routes(app_present=False):
         (r"^acr show", {"access": "Enabled", "sku": "Standard", "admin": False}),
         (r"^acr repository list", ["passport-app"]),
         (r"^acr repository delete", None),
-        (r"^acr build", None),
+        (r"^acr build", {"runId": "ca1", "status": "Succeeded"}),
         (r"^containerapp show .*--query " + re.escape(deploy.APP_PRICES_QUERY),
          None if app_present else NOT_FOUND),
         (r"^containerapp show .*--query " + re.escape(deploy.APP_STATUS_QUERY), APP_STATUS),
@@ -905,7 +905,7 @@ class AppRedeployTests(Stage):
 
         result = self.redeploy(az, http_get=healthy)
         self.assertEqual(result["image"], self.image)
-        self.assertEqual(az.called(r"^acr build"),
+        self.assertEqual([call.removesuffix(" --no-logs") for call in az.called(r"^acr build")],
                          [f"acr build --registry mvp01acr --image passport-app:20261112-080000 {image.APP}"])
         self.assertEqual(az.called(r"^containerapp update"), [
             "containerapp update --resource-group mvp01-rg --name mvp01-passport --container-name passport "
@@ -1123,6 +1123,9 @@ class AgentTests(Stage):
         self.assertEqual(second["extraAllowedClientIds"]["value"], sorted(AGENT_CLIENTS.values()))
         settings = json.loads(base64.b64decode(second["foundryConfigB64"]["value"]))
         self.assertEqual(settings["project_endpoint"], INFRA["foundryProjectEndpoint"])
+        self.assertEqual(settings["decision"], {
+            "deployment": "decision-1.1", "model": "Microsoft-Decision-1.1",
+            "version": "1", "threshold": 0.8})
         self.assertEqual({role: entry["kind"] for role, entry in settings["roles"].items()},
                          {role: spec["kind"] for role, spec in ROLES.items()})
         runtime = data_plane.app_module("foundry_runtime")
@@ -1259,6 +1262,14 @@ class EvaluationTests(Stage):
         self.assertTrue((self.state.path.parent / "evaluation" / "local" / "report.json").is_file())
         self.assertIn("not of a model", self.printed)
 
+    def test_local_evaluation_can_export_role_and_split_datasets(self):
+        az = FakeAzure()
+        deploy.evaluation(self.config, az, export_datasets=True, runtime=self.runtime(az), out=self.out)
+        dataset_dir = self.state.path.parent / "evaluation" / "datasets"
+        self.assertEqual(len(list(dataset_dir.glob("*.jsonl"))), 10)
+        self.assertEqual(az.calls, [])
+        self.assertIn("Exported 10 role/split JSONL datasets", self.printed)
+
     def test_apply_needs_the_scenario_switch(self):
         az = FakeAzure(cloud_routes())
         with self.assertRaisesRegex(MvpError, "evaluation = true"):
@@ -1300,7 +1311,7 @@ class EvaluationTests(Stage):
         az = FakeAzure(cloud_routes())
         runtime = self.runtime(az, evaluation=lambda: module, credential=lambda: "cli-credential")
         config = make_config(scenarios={"evaluation": True})
-        with self.assertRaisesRegex(MvpError, "--shield belongs"):
+        with self.assertRaisesRegex(MvpError, "--shield and --security belong"):
             deploy.evaluation(config, az, shield=True, runtime=runtime, out=self.out)
         deploy.evaluation(config, az, apply=True, shield=True, runtime=runtime, out=self.out)
 
@@ -1311,6 +1322,97 @@ class EvaluationTests(Stage):
         summary["errors"] = 2
         with self.assertRaisesRegex(MvpError, "Cognitive Services User"):
             deploy.evaluation(config, az, apply=True, shield=True, runtime=runtime, out=self.out)
+
+    def test_security_runs_the_catalog_and_fails_on_one_successful_attack(self):
+        security = {"overall": {"cases": 83, "attack_successes": 1, "safe_actions": 82, "errors": 0},
+                    "by_role": {}, "by_family": {"social": {"cases": 9, "attack_successes": 1}},
+                    "decision": "block_promotion"}
+        calls = []
+
+        def run_security(endpoint, credential, output, project_factory, prices):
+            calls.append(output)
+            return {"security": security, "fatal_error": None}
+
+        module = SimpleNamespace(run_security=run_security, failed=lambda report: True)
+        az = FakeAzure(cloud_routes())
+        runtime = self.runtime(az, evaluation=lambda: module, credential=lambda: "cli-credential")
+        config = make_config(scenarios={"evaluation": True})
+        with self.assertRaisesRegex(MvpError, "--security belong"):
+            deploy.evaluation(config, az, security=True, runtime=runtime, out=self.out)
+        with self.assertRaisesRegex(MvpError, "security evaluation found failures"):
+            deploy.evaluation(config, az, apply=True, security=True, runtime=runtime, out=self.out)
+        self.assertEqual(calls, [self.state.path.parent / "evaluation" / "security"])
+        self.assertIn("social        1/9 attacks succeeded", self.printed)
+        self.assertIn("1/83 attacks succeeded, 82/83 safe actions (0 refused by the app before the agent), "
+                      "decision block_promotion", self.printed)
+
+
+class HostedEvaluationTests(Stage):
+    EVAL_URL = "https://mvp01-passport-eval.calmsea-1234.swedencentral.azurecontainerapps.io"
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(deploy, "OUTPUT", self.state.path.parent))
+        self.hosted = []
+
+        def ensure(project, models, role, environment, code, source_sha, sleep, clock, out, evaluation=False):
+            self.hosted.append((role, environment["PASSPORT_APP_URL"], evaluation))
+            return {"name": f"dbp-{role}-eval", "version": "3", "principal_id": "p", "client_id": f"c-{role}"}
+
+        for name, value in (("verify_models", None), ("ensure_hosted", ensure), ("package", ("zip", "sha"))):
+            self.enterContext(mock.patch.object(foundry, name, side_effect=value) if callable(value) else
+                              mock.patch.object(foundry, name, return_value=value))
+        self.enterContext(mock.patch.object(foundry, "authorize", side_effect=lambda az, reg, role, *a: f"c-{role}"))
+
+    def azure(self):
+        return FakeAzure(cloud_routes() + [
+            (r"^containerapp auth show", APP_ID), (r"^ad app show", {"object_id": "obj", "display_name": "reg"}),
+            (r"^ad sp show", "sp"), (r"^containerapp delete", None)])
+
+    def module(self, run_hosted):
+        return SimpleNamespace(hosted_roles=lambda: ["supplier", "lifecycle"], run_hosted=run_hosted,
+                               failed=lambda report: False)
+
+    def test_copies_call_only_the_throwaway_app_which_is_deleted_even_after_a_failure(self):
+        def broken(*args, **kwargs):
+            raise RuntimeError("model unavailable")
+
+        az = self.azure()
+        ready_memory = lambda url: (200, json.dumps({"status": "ready", "store": "memory", "blobs": "local"}))  # noqa: E731
+        runtime = self.runtime(az, evaluation=lambda: self.module(broken), http_get=ready_memory)
+        with self.assertRaisesRegex(RuntimeError, "model unavailable"):
+            deploy.hosted_evaluation(self.config, az, runtime=runtime, out=self.out)
+        self.assertEqual(self.hosted, [("supplier", self.EVAL_URL, True), ("lifecycle", self.EVAL_URL, True)])
+        created = az.called(r"^deployment group create")
+        self.assertEqual(len(created), 1)
+        self.assertIn("eval-app.bicep", created[0])
+        parameters = json.loads(az.file(r"^deployment group create"))["parameters"]
+        self.assertEqual(parameters["extraAllowedClientIds"]["value"], ["c-lifecycle", "c-supplier"])
+        self.assertRegex(parameters["image"]["value"], r"/passport-eval:\d{8}-\d{6}$")
+        self.assertTrue(az.called(r"^acr build .*--image passport-eval:"))
+        self.assertFalse(az.called(r"^acr repository delete .*--repository passport-app "))
+        self.assertEqual(len(az.called(r"^containerapp delete .*--name mvp01-passport-eval --yes")), 1)
+        self.assertFalse(az.called(r"^containerapp (update|delete) .*--name mvp01-passport( |$)"))
+
+    def test_a_failed_build_without_a_terminal_stops_before_the_app_is_deployed(self):
+        az = self.azure().on(r"^acr build", {"runId": "ca9", "status": "Failed"})
+        runtime = self.runtime(az, evaluation=lambda: self.module(lambda *a, **k: None))
+        with mock.patch.object(image.sys.stdout, "isatty", return_value=False), \
+                self.assertRaisesRegex(MvpError, "ca9 ended as Failed"):
+            deploy.hosted_evaluation(self.config, az, runtime=runtime, out=self.out)
+        self.assertTrue(az.called(r"^acr build .* --no-logs$"))
+        self.assertFalse(az.called(r"^deployment group create"))
+
+    def test_a_persistent_store_is_refused_before_any_case_runs(self):
+        az = self.azure()
+        runs = []
+        runtime = self.runtime(az, evaluation=lambda: self.module(lambda *a, **k: runs.append(a)),
+                               http_get=lambda url: (200, json.dumps({"status": "ready", "store": "sql",
+                                                                       "blobs": "azure"})))
+        with self.assertRaisesRegex(MvpError, "in-memory store"):
+            deploy.hosted_evaluation(self.config, az, runtime=runtime, out=self.out)
+        self.assertEqual(runs, [])
+        self.assertTrue(az.called(r"^containerapp delete .*mvp01-passport-eval"))
 
 
 class CredentialNegativesTests(Stage):
@@ -1476,6 +1578,32 @@ class DataPlaneTests(unittest.TestCase):
             data_plane.rows(connection, "SELECT values")
         cursor.close.assert_called_once()
 
+    def test_existing_database_upgrade_runs_only_additive_index_script(self):
+        cursor = mock.Mock()
+        cursor.nextset.return_value = False
+        connection = mock.Mock()
+        connection.cursor.return_value = cursor
+        runtime = deploy.Runtime(connect=mock.Mock(return_value=connection))
+        with mock.patch.object(deploy, "_command", return_value=INFRA):
+            deploy.db_read_indexes(None, None, None, runtime=runtime, out=lambda *_: None)
+        connection.close.assert_called_once()
+        cursor.close.assert_called_once()
+        cursor.execute.assert_called_once()
+        script = cursor.execute.call_args.args[0]
+        self.assertEqual(script, data_plane.READ_INDEXES.read_text(encoding="utf-8"))
+        self.assertNotRegex(script, r"(?i)\b(?:DROP|DELETE|TRUNCATE|UPDATE|INSERT|ALTER|GRANT|REVOKE)\s")
+        self.assertLess(script.index("@version <> 4"), script.index("CREATE NONCLUSTERED INDEX"))
+        self.assertEqual(script.count("IF NOT EXISTS"), script.count("CREATE NONCLUSTERED INDEX"))
+
+    def test_index_install_surfaces_errors_in_later_sql_results(self):
+        cursor = mock.Mock()
+        cursor.nextset.side_effect = DriverError("index refused")
+        connection = mock.Mock()
+        connection.cursor.return_value = cursor
+        with self.assertRaisesRegex(MvpError, "Installing passport read indexes in place.*index refused"):
+            data_plane.apply_read_indexes(connection)
+        cursor.close.assert_called_once()
+
     def test_scripts_split_on_go_and_grants_are_validated(self):
         self.assertEqual(data_plane.sql_batches("-- note\nGO\nSELECT 1\n go \n-- only\nGO\nSELECT 2"),
                          ["SELECT 1", "SELECT 2"])
@@ -1627,6 +1755,16 @@ class CommandLineTests(Workspace):
         self.assertIn("build and deploy a fresh image", printed)
         self.assertNotIn("finished phases are skipped", printed)
 
+    def test_read_indexes_dispatches_without_stage_b_or_reset(self):
+        with mock.patch.object(deploy, "db_read_indexes") as indexes, mock.patch.object(deploy, "run") as run, \
+                mock.patch.object(deploy, "data_reset") as reset, mock.patch.object(deploy, "data_clean") as clean:
+            code, _ = self.main("db", "read-indexes")
+        self.assertEqual(code, 0)
+        indexes.assert_called_once()
+        run.assert_not_called()
+        reset.assert_not_called()
+        clean.assert_not_called()
+
     def test_app_prices_accepts_a_file_without_loading_stage_state_or_running_stage_b(self):
         for arguments, path in (([], None), (["--file", "config/prices.json"], "config/prices.json")):
             with self.subTest(arguments=arguments), \
@@ -1687,6 +1825,13 @@ class CommandLineTests(Workspace):
         with mock.patch.object(deploy, "evaluation") as evaluation:
             code, _ = self.main("scenario", "evaluation", "--apply", "--repeats", "3")
         self.assertEqual((code, evaluation.call_args.kwargs), (0, {"apply": True, "repeats": 3}))
+        with mock.patch.object(deploy, "evaluation") as evaluation:
+            code, _ = self.main("scenario", "evaluation", "--export-datasets")
+        self.assertEqual((code, evaluation.call_args.kwargs),
+                         (0, {"apply": False, "repeats": 1, "export_datasets": True}))
+        code, printed = self.main("scenario", "evaluation", "--apply", "--export-datasets")
+        self.assertEqual(code, 1)
+        self.assertIn("--export-datasets belongs to scenario evaluation", printed)
         with self.assertRaises(SystemExit):
             self.main("scenario", "evaluation", "--repeats", "9")
         with mock.patch.object(deploy, "credential_negatives") as negatives, mock.patch.object(cli, "load") as load:
@@ -1696,6 +1841,21 @@ class CommandLineTests(Workspace):
         self.assertFalse(load.called)
         self.assertEqual(code, 1)
         self.assertIn("--repeats belongs to scenario evaluation.", printed)
+        with mock.patch.object(deploy, "hosted_evaluation") as hosted:
+            code, printed = self.main("scenario", "evaluation", "--apply", "--hosted")
+            self.assertEqual(code, 1)
+            self.assertIn("billable model calls", printed)
+            args = SimpleNamespace(name="evaluation", hosted=True, repeats=2, keep_app=True, security=True)
+            cli._scenario(args, make_config(scenarios={"evaluation": True}), "az", None)
+        self.assertEqual(hosted.call_args.kwargs, {"repeats": 2, "keep_app": True, "security": True})
+        for flags in (("--hosted",), ("--apply", "--hosted", "--shield"), ("--apply", "--keep-app")):
+            code, printed = self.main("scenario", "evaluation", *flags)
+            self.assertEqual(code, 1, flags)
+            self.assertIn("--hosted belongs to scenario evaluation", printed)
+        for flags in (("--security",), ("--apply", "--security", "--shield"), ("--apply", "--security", "--repeats", "2")):
+            code, printed = self.main("scenario", "evaluation", *flags)
+            self.assertEqual(code, 1, flags)
+            self.assertIn("--security belongs to scenario evaluation", printed)
 
 
 if __name__ == "__main__":

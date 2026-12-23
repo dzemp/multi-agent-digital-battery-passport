@@ -569,6 +569,7 @@ GO
 -- The operator copies them to Fabric. Columns whose source arrives in a later version carry interim values.
 CREATE OR ALTER VIEW report.v_passport_status AS
 SELECT s.battery_id,
+       (SELECT pk.series_id FROM dbp.Packages AS pk WHERE pk.build_id = s.build_id) AS series_id,
        s.model_id,
        s.plant_id,
        s.batch_id,
@@ -633,6 +634,7 @@ GO
 -- lot's compliance case (open or accepted; a lot has at most one case, reopened in place), else 'none'.
 CREATE OR ALTER VIEW report.v_lot_claim_status AS
 SELECT l.lot_id,
+       p.series_id,
        l.supplier_id,
        l.material,
        CAST(CASE WHEN EXISTS (SELECT 1 FROM dbp.ConnectorMessages AS m

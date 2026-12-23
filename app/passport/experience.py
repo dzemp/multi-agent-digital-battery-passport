@@ -122,7 +122,7 @@ def production_scope(request, settings, service, battery=None, lot=None):
 
 
 def live_mode(request):
-    return request.query_params.get("live", request.cookies.get(LIVE_COOKIE, "1")) != "0"
+    return request.query_params.get("live", request.cookies.get(LIVE_COOKIE, "0")) == "1"
 
 
 @dataclass(frozen=True)
@@ -308,32 +308,36 @@ def resolve(service, stop, series, oem_id=None):
         packages = tx.select("Packages", series_id=series)
         if not packages:
             return None, "No package for this series. Prepare it first, then refresh."
-        ids = sorted({r["battery_id"] for p in packages for r in tx.select("PackageBatteries", build_id=p["build_id"])})
+        ids = {r["battery_id"] for r in tx.select("PackageBatteries", build_id={p["build_id"] for p in packages},
+                                                columns=("battery_id",))}
+        if stop.target == "exec":
+            return "/exec?" + urlencode({"series": series}), ""
         if stop.profiles == ("oem",) and oem_id:
-            assigned = {p["battery_id"] for p in tx.select("OEMPhysicalPacks", oem_id=oem_id, series_id=series)}
-            ids = [b for b in ids if b in assigned and (tx.get("PassportState", b) or {}).get("committed_version")]
             if stop.target == "fleet":
                 return "/oem/fleet?" + urlencode({"series_id": series}), ""
+            assigned = {p["battery_id"] for p in tx.select("OEMPhysicalPacks", oem_id=oem_id, series_id=series,
+                                                        columns=("battery_id",))}
+            ids = {s["battery_id"] for s in tx.select("PassportState", battery_id=ids & assigned,
+                                                     columns=("battery_id", "committed_version"))
+                   if s["committed_version"]}
             if not ids:
                 return None, "No entitled issued packs are available here. Check the imported feed and series."
-        states = [s for b in ids if (s := tx.get("PassportState", b))]
-        lots = {lot for s in states for lot in s["lot_ids"].split(",")}
-        reviews = [r for r in tx.select("Reviews") if r["lot_id"] in lots]
-        cases = [c for c in tx.select("ComplianceCases") if c["lot_id"] in lots]
-        requests = [r for r in tx.select("SecondLifeRequests") if r["battery_id"] in ids]
-    query = "?" + urlencode({"series": series})
-    if stop.target == "exec":
-        return "/exec" + query, ""
+        if stop.target in ("hold", "case"):
+            lots = {lot for s in tx.select("PassportState", battery_id=ids, columns=("lot_ids",))
+                    for lot in s["lot_ids"].split(",")}
+            records = tx.select("Reviews" if stop.target == "hold" else "ComplianceCases", lot_id=lots)
+        elif stop.target in ("second-life", "successor"):
+            records = tx.select("SecondLifeRequests", battery_id=ids)
     if stop.target == "hold":
-        matching = sorted(reviews, key=lambda r: (r["status"] == "open", r["opened_utc"]), reverse=True)
+        matching = sorted(records, key=lambda r: (r["status"] == "open", r["opened_utc"]), reverse=True)
         return (f"/holds/{matching[0]['review_id']}", "") if matching else (
             None, "No sourcing review exists in this series. Run prepare and check the Supplier result.")
     if stop.target == "case":
-        matching = sorted(cases, key=lambda c: (c["status"] == "open", c["opened_utc"]), reverse=True)
+        matching = sorted(records, key=lambda c: (c["status"] == "open", c["opened_utc"]), reverse=True)
         return (f"/cases/{matching[0]['case_id']}", "") if matching else (
             None, "No compliance case exists in this series. Check the adverse evidence and Supplier result.")
     if stop.target in ("second-life", "successor"):
-        matching = sorted(requests, key=lambda r: r["requested_utc"], reverse=True)
+        matching = sorted(records, key=lambda r: r["requested_utc"], reverse=True)
         if not matching:
             return None, "No second-life request yet. Run aftercare with --wait 3600, then refresh."
         item = matching[0]
@@ -345,9 +349,9 @@ def resolve(service, stop, series, oem_id=None):
         return f"/p/{item['successor_id']}", ""
     # Prefer the story's named records, including tags, without using records from another series.
     prefix = "B-005" if stop.target == "passport-recycled" else "B-001" if stop.target == "trail-held" else "B-003"
-    battery = next((b for b in ids if b == prefix or b.startswith(prefix + "-")), None)
+    battery = next((b for b in sorted(ids) if b == prefix or b.startswith(prefix + "-")), None)
     if not battery and stop.profiles == ("oem",):
-        battery = ids[0]
+        battery = min(ids)
     if not battery:
         return None, f"This series has no {prefix} story battery. Choose a five-battery synthetic series."
     return f"/{'trail' if stop.target.startswith('trail') else 'p'}/{battery}", ""

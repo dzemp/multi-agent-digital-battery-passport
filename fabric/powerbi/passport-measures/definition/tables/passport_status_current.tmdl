@@ -1,5 +1,8 @@
-/// Newest status of each synthetic battery passport, from the newest app export (v2 columns).
+/// Newest status of each synthetic battery passport, from the newest app export (v3 columns).
 table passport_status_current
+
+	measure 'Series in export' = DISTINCTCOUNT(passport_status_current[series_id])
+		formatString: 0
 
 	measure 'Unpublished batteries' = COUNTROWS(FILTER(passport_status_current, NOT(passport_status_current[committed_version] > 0)))
 		formatString: 0
@@ -49,6 +52,11 @@ table passport_status_current
 		dataType: string
 		summarizeBy: none
 		sourceColumn: battery_id
+
+	column series_id
+		dataType: string
+		summarizeBy: none
+		sourceColumn: series_id
 
 	column model_id
 		dataType: string

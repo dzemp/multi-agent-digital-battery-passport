@@ -126,6 +126,34 @@ class SqlStatementTests(unittest.TestCase):
         self.assertEqual(from_sql("f", 27), 27.0)
         self.assertIsNone(to_sql("t", None))
 
+    def test_scoped_projection_and_latest_rows_match_memory_store(self):
+        cursor = FakeCursor(rows=[(4,), (3,)])
+        sql = SqlTx(cursor)
+        store = MemoryStore()
+        with store.transaction() as tx:
+            for subject in ("MAIN-001", "BETA-001", "MAIN-001", "MAIN-001"):
+                tx.insert("AuditEvents", {"subject": subject})
+        filters = {"columns": ("event_id",), "subject": {"MAIN-001"}, "limit": 2, "descending": True}
+        with store.read() as memory:
+            self.assertEqual(sql.select("AuditEvents", **filters), memory.select("AuditEvents", **filters))
+        statement, parameters = cursor.calls[0]
+        self.assertIn("SELECT TOP (?) event_id FROM dbp.AuditEvents WHERE subject IN (?)", statement)
+        self.assertIn("ORDER BY event_id DESC", statement)
+        self.assertEqual(parameters, [2, "MAIN-001"])
+        self.assertEqual(sql.select("AuditEvents", subject=set()), [])
+        self.assertEqual(len(cursor.calls), 1)
+
+    def test_large_scope_uses_a_single_typed_json_parameter(self):
+        cursor = FakeCursor()
+        SqlTx(cursor).select("PassportState", battery_id=[f"PACK-{i}" for i in range(2200)])
+        statement, (scope,) = cursor.calls[0]
+        self.assertIn("battery_id IN (SELECT value FROM OPENJSON(?)", statement)
+        self.assertEqual(statement.count("?"), 1)
+        self.assertIn("PACK-2199", scope)
+        SqlTx(cursor).select("AuditEvents", subject=["\u96fb\u6c60"] + [f"PACK-{i}" for i in range(32)])
+        statement, _ = cursor.calls[-1]
+        self.assertIn("value nvarchar(max)", statement)
+
     def test_get_rejects_an_incomplete_or_extra_key_before_querying(self):
         cursor = FakeCursor()
         with MemoryStore().read() as memory:

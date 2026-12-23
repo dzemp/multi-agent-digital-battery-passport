@@ -11,11 +11,15 @@ import re
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path as FilePath
+from time import perf_counter
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Path, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
+from opentelemetry.trace import get_current_span
 from starlette.concurrency import run_in_threadpool
 
 from . import APP_VERSION, access, aftersales_import, experience, screens
@@ -26,6 +30,7 @@ from .config import Settings
 from .connector import Connector
 from .events import Events
 from .ledger import build_ledger
+from .perf import TIMED_ROUTES, ReadTiming, read_timing
 from .service import EVIDENCE_KINDS, PassportService
 from .settings_store import SettingsAdmin
 from .store import SCHEMA_VERSION, MemoryStore
@@ -40,8 +45,39 @@ EVIDENCE_UPLOADERS = {  # role -> evidence kinds it may upload
     COMPLIANCE: {"adverse_report", "audit_report"},
 }
 MAX_MESSAGE_BYTES = 64 * 1024
-CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; script-src-attr 'none'; "
+CSP = ("default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; script-src-attr 'none'; "
        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+
+
+class TimedReadRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        if self.path not in TIMED_ROUTES or "GET" not in self.methods:
+            return handler
+
+        async def timed(request):
+            timing = ReadTiming()
+            token = read_timing.set(timing)
+            started = perf_counter()
+            try:
+                response = await handler(request)
+            finally:
+                read_timing.reset(token)
+                elapsed = (perf_counter() - started) * 1000
+                span = get_current_span()
+                if span.is_recording():
+                    measures = {"db.read_queries": timing.queries, "db.read_ms": timing.query_ms,
+                                "db.connect_ms": timing.connect_ms, "db.read_contexts": timing.reads}
+                    span.set_attribute("microsoft.custom_measurements", json.dumps(measures))
+                if elapsed >= 500:
+                    log.warning("Slow read %s: %.0f ms (%d queries, %.0f ms query time, %.0f ms connecting)",
+                                self.path, elapsed, timing.queries, timing.query_ms, timing.connect_ms)
+            response.headers["Server-Timing"] = (
+                f'app;dur={elapsed:.2f}, db;dur={timing.query_ms:.2f};desc="{timing.queries} queries", '
+                f'db_connect;dur={timing.connect_ms:.2f};desc="{timing.reads} read contexts"')
+            return response
+
+        return timed
 
 
 def build_service(settings):
@@ -149,6 +185,8 @@ def create_app(settings=None, service=None, agent_runner=None, telemetry=None, l
 
     app = FastAPI(title="Digital battery passport (synthetic MVP)", version=APP_VERSION, lifespan=lifespan,
                   docs_url="/docs", redoc_url=None)
+    app.router.route_class = TimedReadRoute
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
     app.mount("/static", StaticFiles(directory=FilePath(__file__).with_name("static")), name="static")
     app.state.settings, app.state.service, app.state.worker = settings, service, worker
     app.state.telemetry, app.state.ledger, app.state.events = telemetry, ledger, events
@@ -165,6 +203,9 @@ def create_app(settings=None, service=None, agent_runner=None, telemetry=None, l
         if (response.headers.get("content-type", "").startswith("text/html") or request.url.path == "/me"
                 or request.url.path.endswith("/view")):
             response.headers["Cache-Control"] = "no-store"
+        elif (request.url.path == "/static/passport.css" and
+              request.query_params.get("v") == screens.PASSPORT_CSS_VERSION and response.status_code in (200, 304)):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
 
     def who(request):
@@ -221,7 +262,8 @@ def create_app(settings=None, service=None, agent_runner=None, telemetry=None, l
     # ---- passports -----------------------------------------------------------------------------
     @app.get("/passports")
     def passports():
-        return {"passports": service.list_passports(), "board": service.board()}
+        rows, board = service.passport_listing()
+        return {"passports": rows, "board": board}
 
     @app.get("/passports/{battery_id}")
     def passport(battery_id: str = Path(pattern=ID)):
@@ -320,7 +362,8 @@ def create_app(settings=None, service=None, agent_runner=None, telemetry=None, l
 
     @app.get("/agents/tasks/{task_id}/{section}")
     def agent_section(request: Request, task_id: str, section: str, attempt_id: str | None = None):
-        agent_enabled()
+        if not settings.evaluation:
+            agent_enabled()
         person = require(request, "Passport.Agent.Supplier", "Passport.Agent.Lifecycle")
         role = "supplier" if person.has_any(("Passport.Agent.Supplier",)) else "lifecycle"
         try:
@@ -328,6 +371,34 @@ def create_app(settings=None, service=None, agent_runner=None, telemetry=None, l
         except CommandError as error:
             if error.status == 403:
                 events.agent_denied(request, person, error.body.get("error") or "section_denied")
+            return JSONResponse(error.body, error.status)
+
+    def evaluation_enabled():
+        if not settings.evaluation:
+            raise HTTPException(404, "Not Found")
+
+    @app.post("/evaluation/tasks")
+    async def evaluation_task(request: Request):
+        """Throwaway evaluation app only (DBP_EVALUATION=on with an in-memory store): inject one held-out case."""
+        evaluation_enabled()
+        person = require(request, OPERATOR)
+        data = await read_input(request)
+        if set(data) != {"role", "case_id", "context"}:
+            raise HTTPException(422, "Send role, case_id and context.")
+        try:
+            prepared = await run_in_threadpool(agents.prepare_evaluation, data["role"], data["case_id"],
+                                               data["context"], person.actor())
+        except CommandError as error:
+            return JSONResponse(error.body, error.status)
+        return JSONResponse(prepared, 201)
+
+    @app.get("/evaluation/tasks/{task_id}/reads")
+    def evaluation_reads(request: Request, task_id: str, attempt_id: str):
+        evaluation_enabled()
+        require(request, OPERATOR)
+        try:
+            return {"task_id": task_id, "attempt_id": attempt_id, "sections": agents.attempt_reads(task_id, attempt_id)}
+        except CommandError as error:
             return JSONResponse(error.body, error.status)
 
     @app.post("/agents/{role}/run")
