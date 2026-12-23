@@ -265,7 +265,8 @@ class SimulatorTests(TempFolder):
         record = json.loads(simulator.evidence_bytes(documents["lot-li-c-transport-record.json"]))
         self.assertNotEqual(claim["origin_site"], record["loaded_at_site"])
         adverse = documents["lot-co-c-adverse-report.json"]
-        self.assertEqual([a["topic"] for a in adverse["allegations"]], simulator.allegation_topics("LOT-CO-C", 18, "A7"))
+        self.assertEqual([a["topic"] for a in adverse["allegations"]],
+                         simulator.allegation_topics("LOT-CO-C", 18, "A7"))
         self.assertEqual([f["topic"] for f in documents["lot-co-c-audit-report.json"]["findings"]],
                          [a["topic"] for a in adverse["allegations"]])
 
@@ -652,13 +653,15 @@ class PackageCheckTests(TempFolder):
 
 
 class ExportTests(TempFolder):
-    ROW = {"battery_id": "B-001", "series_id": "SERIES-MAIN", "model_id": simulator.MODEL_ID, "plant_id": "PLANT-SE", "batch_id": "BATCH-1",
+    ROW = {"battery_id": "B-001", "series_id": "SERIES-MAIN", "model_id": simulator.MODEL_ID,
+           "plant_id": "PLANT-SE", "batch_id": "BATCH-1",
            "chemistry": "NMC811", "rated_kwh": 75.0, "eligibility": "eligible", "hold_reason": None,
            "lifecycle_status": "active", "committed_version": 1, "committed_utc": "2026-11-12T08:00:00Z",
            "snapshot_state": "written", "footprint_per_kwh": 61.5, "footprint_verified": 1, "recycled_co_pct": 12.0,
            "recycled_li_pct": 4.0, "recycled_ni_pct": 8.0, "successor_id": None,
            "second_life_value_eur_illustrative": None, "registry_status": "not_registered", "data_label": "synthetic"}
-    LOT = {"lot_id": "LOT-LI-A", "series_id": "SERIES-MAIN", "supplier_id": "SUP-LI", "material": "lithium", "claim_status": "verified",
+    LOT = {"lot_id": "LOT-LI-A", "series_id": "SERIES-MAIN", "supplier_id": "SUP-LI",
+           "material": "lithium", "claim_status": "verified",
            "case_state": "none", "fields_complete": 1, "data_label": "synthetic"}
     ID = "EXP-20261112T080000Z"
 

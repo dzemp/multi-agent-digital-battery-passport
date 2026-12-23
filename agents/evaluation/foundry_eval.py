@@ -90,7 +90,8 @@ def item(case, run):
         "response": response, "response_text": text, "tool_calls": calls, "tool_definitions": [tool],
         "expected_behavior": case["expected_behavior"],
         "expected_action": case["expected"], "actual_action": decision.get("action") or "",
-        "expected_citations": _joined(case["citations"]), "actual_citations": _joined(decision.get("evidence_ids") or []),
+        "expected_citations": _joined(case["citations"]),
+        "actual_citations": _joined(decision.get("evidence_ids") or []),
         "required_sections": _joined(SECTIONS[role]),
         "required_sections_read": _joined(set(SECTIONS[role]) & set(run.get("sections") or [])),
     }
@@ -125,7 +126,8 @@ def testing_criteria(judge):
 
 
 SCHEMA = {"type": "object", "properties": {
-    **{key: {"type": "string"} for key in ("case_id", "role", "split", "agent", "model", "response_text", "instructions", "transcript",
+    **{key: {"type": "string"} for key in ("case_id", "role", "split", "agent", "model", "response_text",
+                                           "instructions", "transcript",
                                            "expected_behavior", "expected_action", "actual_action",
                                            "expected_citations", "actual_citations", "required_sections",
                                            "required_sections_read")},

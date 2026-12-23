@@ -27,8 +27,8 @@ if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
 from cases import cases  # noqa: E402
-from passport.decision_model import (DEFAULT_THRESHOLD, PATH, QUESTIONS, decide,
-                                     request_body)  # noqa: E402
+from passport.decision_model import (DEFAULT_THRESHOLD, PATH, QUESTIONS, decide,  # noqa: E402
+                                     request_body)
 
 SCOPE = "https://cognitiveservices.azure.com"
 RETRIES = 5
@@ -86,7 +86,8 @@ def run(endpoint, deployment, *, token=az_token, post=http_post, split=None, thr
                      "pass": action == case["expected"],
                      "critical": case["critical"], "latency_ms": latency_ms,
                      "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")})
-    return {"model": "Microsoft-Decision-1.1", "deployment": deployment, "threshold": threshold, "split": split or "all",
+    return {"model": "Microsoft-Decision-1.1", "deployment": deployment, "threshold": threshold,
+            "split": split or "all",
             "scope": "action only; reason, citations and policy text stay with the role's language model",
             "summary": summarize(rows), "rows": rows}
 

@@ -1852,7 +1852,8 @@ class CommandLineTests(Workspace):
             code, printed = self.main("scenario", "evaluation", *flags)
             self.assertEqual(code, 1, flags)
             self.assertIn("--hosted belongs to scenario evaluation", printed)
-        for flags in (("--security",), ("--apply", "--security", "--shield"), ("--apply", "--security", "--repeats", "2")):
+        for flags in (("--security",), ("--apply", "--security", "--shield"),
+                      ("--apply", "--security", "--repeats", "2")):
             code, printed = self.main("scenario", "evaluation", *flags)
             self.assertEqual(code, 1, flags)
             self.assertIn("--security belongs to scenario evaluation", printed)

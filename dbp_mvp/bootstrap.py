@@ -1,4 +1,5 @@
-"""Stage A, run on the operator's laptop or the developer VM: check, deploy the Azure resources, prepare the VM, connect.
+"""Stage A, run on the operator's laptop or the developer VM: check, deploy the Azure resources, \
+prepare the VM, connect.
 
 A0 preflight -> A1 infrastructure (infra/main.bicep) -> A2 developer VM tools and checkout -> A3 access.
 Finished phases are skipped while their inputs are unchanged; --from repeats a phase and every later one.

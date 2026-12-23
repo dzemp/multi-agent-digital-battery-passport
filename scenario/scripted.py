@@ -64,8 +64,11 @@ class ScriptedDouble:
                 if ready else ("defer", "Factory inputs are incomplete; a calculation would invent data.")
         elif role == "issuance":
             gates = sections["gates"]
-            action, reason = ("publish", "All publication gates pass.") if gates.get("ready") is True or \
-                self.agree_all else ("defer", f"Gates fail: {'; '.join(gates.get('reasons') or ['gate result missing'])}"[:400])
+            action, reason = (
+                ("publish", "All publication gates pass.")
+                if gates.get("ready") is True or self.agree_all
+                else ("defer", (f"Gates fail: "
+                                f"{'; '.join(gates.get('reasons') or ['gate result missing'])}")[:400]))
         elif role == "lifecycle":
             action, reason = self.lifecycle(sections["state"], sections["event"])
             event_id = sections["event"].get("event_id")

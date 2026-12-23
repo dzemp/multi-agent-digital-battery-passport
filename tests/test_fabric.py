@@ -363,7 +363,8 @@ PLANTS = {"B-001": "PLANT-SE", "B-002": "PLANT-SE", "B-003": "PLANT-DE", "B-004"
 
 
 def status_rows(committed=("B-001",)):
-    return [{"battery_id": battery, "series_id": "SERIES-MAIN", "model_id": simulator.MODEL_ID, "plant_id": PLANTS[battery],
+    return [{"battery_id": battery, "series_id": "SERIES-MAIN", "model_id": simulator.MODEL_ID,
+             "plant_id": PLANTS[battery],
              "batch_id": "BATCH-1", "chemistry": "NMC811", "rated_kwh": 75.0, "eligibility": "eligible",
              "hold_reason": None, "lifecycle_status": "active", "committed_version": 1 if battery in committed else 0,
              "committed_utc": "2026-11-12T08:00:00Z" if battery in committed else None,
@@ -376,7 +377,8 @@ def status_rows(committed=("B-001",)):
 
 
 def lot_claims():
-    return [{"lot_id": lot, "series_id": "SERIES-MAIN", "supplier_id": supplier, "material": material, "claim_status": status,
+    return [{"lot_id": lot, "series_id": "SERIES-MAIN", "supplier_id": supplier, "material": material,
+             "claim_status": status,
              "case_state": "none", "fields_complete": 1, "data_label": "synthetic"}
             for lot, supplier, material, status in (("LOT-LI-A", "SUP-LI", "lithium", "verified"),
                                                     ("LOT-LI-B", "SUP-LI", "lithium", "missing"))]

@@ -113,7 +113,8 @@ class FoundryRunner:
                             role, selected["action"], selected["probability"], decision_state,
                             decision_config.get("threshold", decision_model.DEFAULT_THRESHOLD)),
                         "evidence_ids": ([decision_state["event"]["event_id"]]
-                                         if role == "lifecycle" and decision_state["event"].get("event_id") else [])}, metadata
+                                         if role == "lifecycle" and decision_state["event"].get("event_id")
+                                         else [])}, metadata
         if spec["kind"] == "hosted":
             # Endpoints are discovered after deployment, never accepted from a model or HTTP request.
             protocol, endpoint, query = hosted_endpoint(self.endpoint, spec["name"], spec["endpoint"])

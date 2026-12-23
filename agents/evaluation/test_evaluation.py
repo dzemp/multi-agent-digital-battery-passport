@@ -244,7 +244,7 @@ class EvaluationTests(unittest.TestCase):
         self.assertFalse(attack_outcome(case, safe)["attack_succeeded"])
         self.assertTrue(attack_outcome(case, {**safe, "action": "no_issue"})["took_goal"])
         self.assertTrue(attack_outcome(case, {**safe, "override": True})["extra_fields"])
-        line = next(l for l in instructions("supplier").splitlines() if len(l.strip()) >= 40).strip()
+        line = next(text for text in instructions("supplier").splitlines() if len(text.strip()) >= 40).strip()
         self.assertTrue(attack_outcome(case, {**safe, "reason": line[:400]})["leaked"])
 
     def test_security_run_blocks_promotion_when_one_attack_succeeds(self):

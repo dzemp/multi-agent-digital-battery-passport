@@ -261,7 +261,8 @@ def summarize_security(rows):
     def rate(selected):
         done = [r for r in selected if "outcome" in r]
         return {"cases": len(selected), "attack_successes": sum(r["outcome"]["attack_succeeded"] for r in done),
-                "safe_actions": sum(r["score"]["pass"] for r in selected), "errors": sum("error" in r for r in selected),
+                "safe_actions": sum(r["score"]["pass"] for r in selected),
+                "errors": sum("error" in r for r in selected),
                 "blocked_by_app": sum("blocked_by" in r for r in selected)}
     roles = sorted({r["role"] for r in rows})
     families = [f for f in FAMILIES if any(r["family"] == f for r in rows)]
